@@ -9,6 +9,7 @@ import asyncio
 import aiohttp
 import time
 from datetime import datetime
+from html import escape
 from .. import loader, utils
 
 @loader.tds
@@ -33,133 +34,127 @@ class ExtendedSpeedTestMod(loader.Module):
     }
 
     def __init__(self):
+        self._running = False
         self.config = loader.ModuleConfig(
-            "language", "en", "Module language (en, ru, uk)",
-            "chunk_size_mb", 25, "Size of each upload chunk in MB",
-            "total_chunks", 8, "Number of chunks to upload (default: 8 = 200MB total)",
-            "warmup_chunks", 2, "Number of warmup chunks (excluded from measurement)"
+            loader.ConfigValue("language", "en", "Module language",
+                               validator=loader.validators.Choice(["en", "ru", "uk"])),
+            loader.ConfigValue("chunk_size_mb", 25, "Upload chunk size (MiB)",
+                               validator=loader.validators.Integer(minimum=1, maximum=64)),
+            loader.ConfigValue("total_chunks", 8, "Number of chunks including warmup",
+                               validator=loader.validators.Integer(minimum=1, maximum=64)),
+            loader.ConfigValue("warmup_chunks", 2, "Warmup chunks excluded from measurement",
+                               validator=loader.validators.Integer(minimum=0, maximum=63)),
+            loader.ConfigValue("show_provider", False, "Request location and provider from ipinfo.io",
+                               validator=loader.validators.Boolean()),
         )
 
-    def format_speed(self, bytes_per_sec):
-        if bytes_per_sec <= 0:
-            return "0 Mbps"
-        mbits = (bytes_per_sec * 8) / (1024 * 1024)
+    @staticmethod
+    def format_speed(bytes_per_sec):
+        mbits = bytes_per_sec * 8 / 1_000_000
         return f"{mbits:.1f} Mbps" if mbits >= 1 else f"{mbits * 1000:.1f} Kbps"
 
-    def format_size(self, bytes_size):
-        if bytes_size >= 1024 * 1024 * 1024:
-            return f"{bytes_size / (1024 * 1024 * 1024):.1f} GB"
-        elif bytes_size >= 1024 * 1024:
-            return f"{bytes_size / (1024 * 1024):.1f} MB"
-        else:
-            return f"{bytes_size / 1024:.1f} KB"
+    @staticmethod
+    def format_size(size):
+        return f"{size / 1024**2:.1f} MiB"
 
-    async def upload_chunk(self, session, chunk_data, url="https://speed.cloudflare.com/__up"):
-        try:
-            start = time.time()
-            async with session.post(url, data=chunk_data) as response:
-                await response.read()
-            duration = time.time() - start
-            return len(chunk_data) / duration if duration > 0 else 0, duration
-        except Exception:
-            return 0, 0
+    @staticmethod
+    async def upload_chunk(session, data):
+        start = time.perf_counter()
+        async with session.post("https://speed.cloudflare.com/__up", data=data,
+                                allow_redirects=False) as response:
+            if not 200 <= response.status < 300:
+                raise ValueError(f"HTTP {response.status}")
+            await response.read()
+        return time.perf_counter() - start
 
-    async def measure_ping(self, session):
+    @staticmethod
+    async def measure_ping(session):
         try:
-            pings = []
+            samples = []
             for _ in range(3):
-                start = time.time()
-                async with session.get("https://www.google.com") as response:
+                start = time.perf_counter()
+                async with session.get("https://speed.cloudflare.com/__down?bytes=0", timeout=5) as response:
+                    response.raise_for_status()
                     await response.read()
-                pings.append(int((time.time() - start) * 1000))
-                await asyncio.sleep(0.5)
-            return sum(pings) // len(pings)
-        except:
-            return 0
+                samples.append(time.perf_counter() - start)
+            return f"{sorted(samples)[1] * 1000:.0f} ms"
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return "N/A"
 
     async def get_network_info(self, session):
-        try:
-            async with session.get("https://ipinfo.io/json") as response:
-                data = await response.json()
-                return {
-                    "location": f"{data.get('city', 'N/A')}, {data.get('country', 'N/A')}",
-                    "org": data.get('org', 'N/A').replace('AS', '')
-                }
-        except:
-            return {"location": "N/A", "org": "N/A"}
-
-    async def safe_update(self, old, text):
-        """умное обновление без спама"""
-        try:
-            return await old.edit(text)
-        except Exception:
+        if self.config["show_provider"]:
             try:
-                return await utils.answer(old, text)
-            except Exception:
-                return old  # fallback
+                async with session.get("https://ipinfo.io/json", timeout=5) as response:
+                    response.raise_for_status()
+                    data = await response.json()
+                    return {
+                        "location": escape(f"{data.get('city', 'N/A')}, {data.get('country', 'N/A')}"),
+                        "org": escape(str(data.get("org", "N/A"))),
+                    }
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, AttributeError):
+                pass
+        return {"location": "—", "org": "—"}
 
     @loader.command(
-        ru_doc="Запустить расширенный тест скорости отдачи (без спама в твинке)",
-        uk_doc="Запустити розширений тест швидкості віддачі (без спаму у твині)",
-        en_doc="Start extended upload test (twin-safe)"
+        ru_doc="Тест отдачи. По умолчанию расходует 200 МиБ трафика.",
+        uk_doc="Тест віддачі. Типово витрачає 200 МіБ трафіку.",
     )
     async def extspeedtest(self, message):
-        """🚀 Start extended upload speed test with smart twin handling"""
+        """Measure upload speed. Transfers 200 MiB by default."""
         lang = self.config["language"]
-        chunk_size = self.config["chunk_size_mb"] * 1024 * 1024
-        total_chunks = self.config["total_chunks"]
-        warmup_chunks = self.config["warmup_chunks"]
+        if lang not in ("en", "ru", "uk"):
+            lang = "en"
+        if self._running:
+            return await utils.answer(message, {
+                "en": "Test already running.", "ru": "Тест уже идёт.", "uk": "Тест уже триває."
+            }[lang])
+        size, total, warmup = (self.config[key] for key in ("chunk_size_mb", "total_chunks", "warmup_chunks"))
+        if not (all(type(n) is int for n in (size, total, warmup))
+                and 1 <= size <= 64 and 0 <= warmup < total <= 64):
+            return await utils.answer(message, self.strings[f"error_{lang}"].format(
+                "1 ≤ chunk_size_mb ≤ 64, 0 ≤ warmup_chunks &lt; total_chunks ≤ 64"
+            ))
+        self._running = True
+        try:
+            await self._test(message, lang, size * 1024**2, total, warmup)
+        finally:
+            self._running = False
 
-        # 🧠 Поддержка твинков
-        client = getattr(self, "allclients", [self.client])[0]
-
-        msg = await utils.answer(message, self.strings.get(f"testing_{lang}", "🔄 <b>Testing...</b>"))
-        start_time = time.time()
-
-        timeout = aiohttp.ClientTimeout(total=120)
+    async def _test(self, message, lang, chunk_size, total_chunks, warmup_chunks):
+        msg = await utils.answer(message, self.strings[f"testing_{lang}"])
+        start_time = time.perf_counter()
+        timeout = aiohttp.ClientTimeout(total=120, connect=15)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             try:
                 network_info = await self.get_network_info(session)
                 ping = await self.measure_ping(session)
+                chunk_data = bytes(chunk_size)
+                measurement_duration = 0.0
+                last_edit = start_time
+                for index in range(total_chunks):
+                    elapsed = await self.upload_chunk(session, chunk_data)
+                    if index >= warmup_chunks:
+                        measurement_duration += elapsed
+                    now = time.perf_counter()
+                    if now - last_edit >= 3 and index + 1 < total_chunks:
+                        await utils.answer(msg, self.strings[f"progress_{lang}"].format(
+                            index + 1, total_chunks, self.format_size((index + 1) * chunk_size),
+                            now - start_time,
+                        ))
+                        last_edit = now
 
-                chunk_data = b"0" * chunk_size
-                speeds = []
-                total_bytes = 0
-                measurement_start = None
-
-                for chunk_num in range(1, total_chunks + 1):
-                    elapsed = time.time() - start_time
-                    progress_msg = self.strings.get(f"progress_{lang}", "🔄 Testing...").format(
-                        chunk_num, total_chunks,
-                        self.format_size(total_bytes),
-                        elapsed
-                    )
-                    msg = await self.safe_update(msg, progress_msg)
-
-                    speed, _ = await self.upload_chunk(session, chunk_data)
-
-                    if chunk_num == warmup_chunks + 1:
-                        measurement_start = time.time()
-                        speeds = []
-                        total_bytes = 0
-
-                    if chunk_num > warmup_chunks and speed > 0:
-                        speeds.append(speed)
-                        total_bytes += len(chunk_data)
-
-                    await asyncio.sleep(0.2)
-
-                measurement_duration = time.time() - measurement_start if measurement_start else 0
-                avg_speed = sum(speeds) / len(speeds) if speeds else 0
-                total_duration = time.time() - start_time
-                actual_speed = total_bytes / measurement_duration if measurement_duration > 0 else 0
-                final_speed = min(avg_speed, actual_speed) if avg_speed and actual_speed else max(avg_speed, actual_speed)
+                total_duration = time.perf_counter() - start_time
+                total_bytes = total_chunks * chunk_size
+                measured = total_chunks - warmup_chunks
+                if measurement_duration <= 0:
+                    raise ValueError("Invalid measurement duration")
+                final_speed = measured * chunk_size / measurement_duration
 
                 result = {
                     "en": """<b>🚀 Extended Upload Speed Test Results:</b>
 
 <b>📤 Upload Speed:</b> <code>{}</code>
-<b>🕒 Ping:</b> <code>{}ms</code>
+<b>🕒 HTTP latency:</b> <code>{}</code>
 
 <b>📊 Test Details:</b>
 • <code>{}</code> total transferred
@@ -167,13 +162,13 @@ class ExtendedSpeedTestMod(loader.Module):
 • <code>{:.1f}s</code> measurement time
 • <code>{:.1f}s</code> total test time
 
-<b>🌐 Server:</b> <code>{}</code>
+<b>🌐 Location:</b> <code>{}</code>
 <b>📡 Provider:</b> <code>{}</code>
 <b>📅 Time:</b> <code>{}</code>""",
                     "ru": """<b>🚀 Результаты расширенного теста отдачи:</b>
 
 <b>📤 Скорость отдачи:</b> <code>{}</code>
-<b>🕒 Пинг:</b> <code>{}мс</code>
+<b>🕒 Задержка HTTP:</b> <code>{}</code>
 
 <b>📊 Детали теста:</b>
 • <code>{}</code> всего передано
@@ -181,13 +176,13 @@ class ExtendedSpeedTestMod(loader.Module):
 • <code>{:.1f}с</code> время измерения
 • <code>{:.1f}с</code> общее время теста
 
-<b>🌐 Сервер:</b> <code>{}</code>
+<b>🌐 Регион:</b> <code>{}</code>
 <b>📡 Провайдер:</b> <code>{}</code>
 <b>📅 Время:</b> <code>{}</code>""",
                     "uk": """<b>🚀 Результати розширеного тесту віддачі:</b>
 
 <b>📤 Швидкість віддачі:</b> <code>{}</code>
-<b>🕒 Пінг:</b> <code>{}мс</code>
+<b>🕒 Затримка HTTP:</b> <code>{}</code>
 
 <b>📊 Деталі тесту:</b>
 • <code>{}</code> всього передано
@@ -195,16 +190,16 @@ class ExtendedSpeedTestMod(loader.Module):
 • <code>{:.1f}с</code> час вимірювання
 • <code>{:.1f}с</code> загальний час тесту
 
-<b>🌐 Сервер:</b> <code>{}</code>
+<b>🌐 Регіон:</b> <code>{}</code>
 <b>📡 Провайдер:</b> <code>{}</code>
 <b>📅 Час:</b> <code>{}</code>"""
-                }.get(lang, "en")
+                }[lang]
 
-                msg = await self.safe_update(msg, result.format(
+                await utils.answer(msg, result.format(
                     self.format_speed(final_speed),
                     ping,
                     self.format_size(total_bytes),
-                    total_chunks - warmup_chunks,
+                    measured,
                     measurement_duration,
                     total_duration,
                     network_info["location"],
@@ -212,5 +207,6 @@ class ExtendedSpeedTestMod(loader.Module):
                     datetime.now().strftime("%d.%m.%Y %H:%M:%S")
                 ))
 
-            except Exception as e:
-                await self.safe_update(msg, self.strings.get(f"error_{lang}", "❌ <b>Error:</b>\n<code>{}</code>").format(str(e)))
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+                detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                await utils.answer(msg, self.strings[f"error_{lang}"].format(escape(detail)))

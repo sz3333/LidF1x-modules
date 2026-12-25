@@ -2,10 +2,11 @@
 # scope: hikka_only
 # scope: hikka_min 1.6.2
 
-from hikkatl.types import Message
-from hikkatl.errors import BadRequestError
-from .. import loader, utils
 import asyncio
+import logging
+
+from .. import loader, utils
+
 
 @loader.tds
 class CheeseModule(loader.Module):
@@ -37,13 +38,16 @@ class CheeseModule(loader.Module):
             while True:
                 await self._client.send_message(chat_id, "🧀")
                 await asyncio.sleep(10)
-        except (asyncio.CancelledError, BadRequestError):
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).warning("CheeseSender остановлен: %s", type(exc).__name__)
+        finally:
+            if self.tasks.get(chat_id) is asyncio.current_task():
+                self.tasks.pop(chat_id, None)
 
     @loader.command(ru_doc="Начать сырить каждые 10 секунд")
-    async def сырcmd(self, message: Message):
+    async def сырcmd(self, message):
         """Начать отправлять сыр"""
-        chat_id = utils.get_chat_id(message)
+        chat_id = message.chat_id
 
         if chat_id in self.tasks:
             await utils.answer(message, self.strings("already_cheesing"))
@@ -53,20 +57,22 @@ class CheeseModule(loader.Module):
         await utils.answer(message, self.strings("start_cheesing"))
 
     @loader.command(ru_doc="Остановить сыр")
-    async def стопсырcmd(self, message: Message):
+    async def стопсырcmd(self, message):
         """Остановить отправку сыра"""
-        chat_id = utils.get_chat_id(message)
+        chat_id = message.chat_id
 
-        task = self.tasks.get(chat_id)
+        task = self.tasks.pop(chat_id, None)
         if not task:
             await utils.answer(message, self.strings("not_cheesing"))
             return
 
         task.cancel()
-        del self.tasks[chat_id]
+        await asyncio.gather(task, return_exceptions=True)
         await utils.answer(message, self.strings("stop_cheesing"))
 
     async def on_unload(self):
-        for task in self.tasks.values():
-            task.cancel()
+        tasks = list(self.tasks.values())
         self.tasks.clear()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

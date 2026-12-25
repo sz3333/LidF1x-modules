@@ -20,13 +20,12 @@
 #⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣸⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⡇⠀⠀⠀⠀⠀⠀⠀
 #⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠙⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠋⠀⠀⠀⠀⠀⠀⠀
 
-__version__ = (0, 0, 2)
+__version__ = (0, 1, 0)
 
 # meta developer: @DC_24V
 
 
 import re
-import os
 import io
 import json
 import time
@@ -36,12 +35,10 @@ import socket
 import base64
 import asyncio
 import logging
-import tempfile
 import aiohttp
 from markdown_it import MarkdownIt
 import pytz
 
-from PIL import Image
 from datetime import datetime
 from telethon import types as tg_types
 from telethon.tl.types import Message, DocumentAttributeFilename, DocumentAttributeSticker
@@ -63,10 +60,11 @@ DB_GAUTO_HISTORY_KEY = "grok_gauto_conversations_v1"
 DB_IMPERSONATION_KEY = "grok_impersonation_chats"
 DB_PRESETS_KEY = "grok_prompt_presets"
 GROK_TIMEOUT = 120
-MAX_FFMPEG_SIZE = 90 * 1024 * 1024
+MAX_TEXT = 1024 * 1024
+MAX_IMAGE = 10 * MAX_TEXT
 GROK_API_BASE = "https://api.x.ai/v1"
 
-# requires: aiohttp pytz markdown_it_py Pillow
+# requires: aiohttp pytz markdown-it-py
 
 
 class Grok(loader.Module):
@@ -175,7 +173,7 @@ class Grok(loader.Module):
             loader.ConfigValue("system_instruction", "", self.strings["cfg_system_instruction_doc"], validator=loader.validators.String()),
             loader.ConfigValue("max_history_length", 50, self.strings["cfg_max_history_length_doc"], validator=loader.validators.Integer(minimum=0)),
             loader.ConfigValue("timezone", "Europe/Moscow", self.strings["cfg_timezone_doc"]),
-            loader.ConfigValue("proxy", "", self.strings["cfg_proxy_doc"]),
+            loader.ConfigValue("proxy", "", self.strings["cfg_proxy_doc"], validator=loader.validators.Hidden()),
             loader.ConfigValue(
                 "impersonation_prompt",
                 (
@@ -209,6 +207,7 @@ class Grok(loader.Module):
         self.me = await client.get_me()
         api_key_str = self.config["api_key"]
         self.api_keys = [k.strip() for k in api_key_str.split(",") if k.strip()] if api_key_str else []
+        self.memory_disabled_chats = set(self.get("memory_disabled", []))
         self.conversations = self._load_history_from_db(DB_HISTORY_KEY)
         self.gauto_conversations = self._load_history_from_db(DB_GAUTO_HISTORY_KEY)
         self.impersonation_chats = set(self.db.get(self.strings["name"], DB_IMPERSONATION_KEY, []))
@@ -229,22 +228,28 @@ class Grok(loader.Module):
         return d if isinstance(d, dict) else {}
 
     def _save_history_sync(self, gauto: bool = False):
-        if getattr(self, "_db_broken", False):
-            return
         data, key = (self.gauto_conversations, DB_GAUTO_HISTORY_KEY) if gauto else (self.conversations, DB_HISTORY_KEY)
         try:
             self.db.set(self.strings["name"], key, data)
         except Exception:
-            self._db_broken = True
+            logger.exception("Grok: не удалось сохранить историю")
 
     def _get_structured_history(self, cid, gauto=False):
         d = self.gauto_conversations if gauto else self.conversations
-        if str(cid) not in d:
-            d[str(cid)] = []
-        return d[str(cid)]
+        return d.get(str(cid), [])
+
+    def _forget_cache(self, cid):
+        for key in list(self.last_requests):
+            if key.startswith(f"{cid}:"):
+                del self.last_requests[key]
+        for key, value in list(self.pager_cache.items()):
+            if str(value["chat_id"]) == str(cid):
+                del self.pager_cache[key]
 
     def _clear_history(self, cid, gauto=False):
         d = self.gauto_conversations if gauto else self.conversations
+        if not gauto:
+            self._forget_cache(cid)
         if str(cid) in d:
             del d[str(cid)]
             self._save_history_sync(gauto)
@@ -277,6 +282,8 @@ class Grok(loader.Module):
         messages = []
         if sys_prompt:
             messages.append({"role": "system", "content": sys_prompt})
+        if not self._is_memory_enabled(str(chat_id)):
+            return messages
         history = self._get_structured_history(chat_id, gauto)
         try:
             user_tz = pytz.timezone(self.config["timezone"])
@@ -326,7 +333,7 @@ class Grok(loader.Module):
                         if resp.status == 200:
                             data = json.loads(text)
                             return data["choices"][0]["message"]["content"]
-                        elif resp.status in (429, 503):
+                        elif resp.status == 429:
                             last_error = f"HTTP {resp.status}"
                             continue
                         elif resp.status == 401:
@@ -340,9 +347,8 @@ class Grok(loader.Module):
                             raise ConnectionError(f"Grok API Error {resp.status}: {msg}")
             except (ValueError, ConnectionError):
                 raise
-            except Exception as e:
-                last_error = str(e)
-                continue
+            except (asyncio.TimeoutError, aiohttp.ClientError):
+                raise
         raise RuntimeError(f"all_keys_exhausted|{len(self.api_keys)}")
 
     async def _prepare_content(self, message: Message, custom_text: str = None):
@@ -373,6 +379,7 @@ class Grok(loader.Module):
         has_media = bool(media_source and (media_source.media or media_source.sticker))
 
         if has_media:
+            size = getattr(getattr(media_source, "file", None), "size", None) or 0
             if media_source.sticker and hasattr(media_source.sticker, "mime_type") and media_source.sticker.mime_type == "application/x-tgsticker":
                 alt = next((a.alt for a in media_source.sticker.attributes if isinstance(a, DocumentAttributeSticker)), "?")
                 prompt_chunks.append(f"[Анимированный стикер: {alt}]")
@@ -392,7 +399,9 @@ class Grok(loader.Module):
                     await self.client.download_media(m, bio)
                     return bio.getvalue()
 
-                if mime_type.startswith("image/"):
+                if size > (MAX_IMAGE if mime_type.startswith("image/") else MAX_TEXT):
+                    warnings.append("⚠️ Вложение слишком большое, пропущено.")
+                elif mime_type.startswith("image/"):
                     try:
                         data = await get_bytes(media_source.media or media_source)
                         image_data = base64.b64encode(data).decode("utf-8")
@@ -408,41 +417,12 @@ class Grok(loader.Module):
                     except Exception as e:
                         warnings.append(f"⚠️ Ошибка чтения файла '{filename}': {e}")
 
-                elif mime_type.startswith("audio/"):
-                    input_path, output_path = None, None
-                    try:
-                        with tempfile.NamedTemporaryFile(suffix=f".{filename.split('.')[-1]}", delete=False) as tf:
-                            input_path = tf.name
-                        await self.client.download_media(media_source.media or media_source, input_path)
-                        if os.path.getsize(input_path) > MAX_FFMPEG_SIZE:
-                            warnings.append(f"⚠️ Аудио '{filename}' слишком большое.")
-                        else:
-                            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
-                                output_path = tf.name
-                            proc = await asyncio.create_subprocess_exec(
-                                "ffmpeg", "-y", "-i", input_path, "-c:a", "libmp3lame", "-q:a", "2", output_path,
-                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                            )
-                            await proc.communicate()
-                            with open(output_path, "rb") as f:
-                                audio_b64 = base64.b64encode(f.read()).decode("utf-8")
-                            prompt_chunks.append(f"[Аудиофайл '{filename}' прикреплён. Расшифруй/опиши содержимое, если возможно.]")
-                            # Grok не поддерживает аудио inline, сообщаем пользователю
-                            warnings.append("ℹ️ Grok не поддерживает прямую обработку аудио. Отправлен текстовый контекст.")
-                    except Exception as e:
-                        warnings.append(f"⚠️ Ошибка обработки аудио: {e}")
-                    finally:
-                        for p in [input_path, output_path]:
-                            if p and os.path.exists(p):
-                                os.remove(p)
+                elif mime_type.startswith(("audio/", "video/")):
+                    warnings.append("Аудио и видео не передаются в этом режиме.")
 
-                elif mime_type.startswith("video/"):
-                    warnings.append("ℹ️ Grok не поддерживает прямую обработку видео. Используйте текстовый запрос.")
-                    prompt_chunks.append(f"[Видеофайл '{filename}' был прикреплён, но Grok не может его обработать.]")
-
-        if not user_args and has_media and not image_data:
-            prompt_chunks.append(self.strings["media_reply_placeholder"])
-
+        if not (user_args or "").strip() and not image_data and not getattr(reply, "text", None):
+            if not prompt_chunks[0].startswith("[Содержимое файла"):
+                return "", None, None, warnings
         full_text = "\n".join(c for c in prompt_chunks if c and c.strip()).strip()
         return full_text, image_data, image_mime, warnings
 
@@ -462,7 +442,7 @@ class Grok(loader.Module):
             base_message_id = message.id
             msg_obj = message
 
-        if not self.api_keys:
+        if not (self.config["api_key"] or "").strip(" ,"):
             if not impersonation_mode and status_msg:
                 await utils.answer(status_msg, self.strings["no_api_key"])
             return None
@@ -473,7 +453,12 @@ class Grok(loader.Module):
                 user_text, display_prompt = cached
         else:
             req_display = display_prompt or user_text or self.strings["media_reply_placeholder"]
-            self.last_requests[f"{chat_id}:{base_message_id}"] = (user_text, req_display)
+            if not impersonation_mode and self._is_memory_enabled(str(chat_id)):
+                self._forget_cache(chat_id)
+                if not image_data and self.config["interactive_buttons"]:
+                    if len(self.last_requests) >= 32:
+                        self.last_requests.pop(next(iter(self.last_requests)))
+                    self.last_requests[f"{chat_id}:{base_message_id}"] = (user_text, req_display)
             display_prompt = req_display
 
         try:
@@ -485,7 +470,8 @@ class Grok(loader.Module):
 
         if impersonation_mode:
             my_name = get_display_name(self.me)
-            chat_history_text = await self._get_recent_chat_text(chat_id)
+            chat_history_text = (await self._get_recent_chat_text(chat_id)
+                                 if self._is_memory_enabled(str(chat_id)) else "")
             sys_instruct = self.config["impersonation_prompt"].format(my_name=my_name, chat_history=chat_history_text)
         else:
             sys_val = self.config["system_instruction"]
@@ -525,7 +511,9 @@ class Grok(loader.Module):
                 return result_text
 
             hist_len = len(self._get_structured_history(chat_id)) // 2
-            if self.config["max_history_length"] <= 0:
+            if not self._is_memory_enabled(str(chat_id)):
+                mem_ind = "🧠 Память отключена"
+            elif self.config["max_history_length"] <= 0:
                 mem_ind = self.strings["memory_status_unlimited"].format(hist_len)
             else:
                 mem_ind = self.strings["memory_status"].format(hist_len, self.config["max_history_length"])
@@ -534,10 +522,10 @@ class Grok(loader.Module):
             formatted_body = self._format_response_with_smart_separation(response_html)
             question_html = f"<blockquote>{utils.escape_html((display_prompt or '')[:200])}</blockquote>"
             text_to_send = f"{mem_ind}\n\n{self.strings['question_prefix']}\n{question_html}\n\n{self.strings['response_prefix']}\n{formatted_body}"
-            buttons = self._get_inline_buttons(chat_id, base_message_id) if self.config["interactive_buttons"] else None
+            buttons = self._get_inline_buttons(chat_id, base_message_id) if f"{chat_id}:{base_message_id}" in self.last_requests else None
 
             is_long = len(result_text) > 3500
-            if is_long and self.config["inline_pagination"]:
+            if is_long and self.config["inline_pagination"] and self._is_memory_enabled(str(chat_id)):
                 chunks = self._paginate_text(result_text, 3000)
                 uid = uuid.uuid4().hex[:6]
                 header = (
@@ -545,6 +533,8 @@ class Grok(loader.Module):
                     f"<blockquote>{utils.escape_html((display_prompt or '')[:100])}...</blockquote>\n\n"
                     f"{self.strings['response_prefix']}\n"
                 )
+                if len(self.pager_cache) >= 16:
+                    self.pager_cache.pop(next(iter(self.pager_cache)))
                 self.pager_cache[uid] = {"chunks": chunks, "total": len(chunks), "header": header, "chat_id": chat_id, "msg_id": base_message_id}
                 await self._render_page(uid, 0, call or status_msg)
             elif len(text_to_send) > 4096:
@@ -553,10 +543,10 @@ class Grok(loader.Module):
                 file.name = "Grok_response.txt"
                 if call:
                     await call.answer("Ответ длинный, отправляю файлом...", show_alert=False)
-                    await self.client.send_file(call.chat_id, file, caption=self.strings["response_too_long"], reply_to=call.message_id)
+                    await self.client.send_file(chat_id, file, caption=self.strings["response_too_long"])
                 elif status_msg:
+                    await self.client.send_file(status_msg.chat_id, file, caption=self.strings["response_too_long"])
                     await status_msg.delete()
-                    await self.client.send_file(chat_id, file, caption=self.strings["response_too_long"], reply_to=base_message_id)
             else:
                 if call:
                     await call.edit(text_to_send, reply_markup=buttons)
@@ -579,10 +569,15 @@ class Grok(loader.Module):
     @loader.command()
     async def gk(self, message: Message):
         """[текст или reply] — спросить у Grok."""
-        clean_args = utils.get_args_raw(message)
+        clean_args = utils.get_args_raw(message) or ""
+        if not (clean_args.strip() or message.is_reply or message.media):
+            return await utils.answer(message, self.strings["no_prompt_or_media"])
+        if not (self.config["api_key"] or "").strip(" ,"):
+            return await utils.answer(message, self.strings["no_api_key"])
         status_msg = await utils.answer(message, self.strings["processing"])
-        status_msg = await self.client.get_messages(status_msg.chat_id, ids=status_msg.id)
         user_text, img_data, img_mime, warnings = await self._prepare_content(message, custom_text=clean_args)
+        if warnings and not user_text and not img_data:
+            return await utils.answer(status_msg, utils.escape_html("\n".join(warnings)))
         if warnings:
             try:
                 await status_msg.edit(f"{status_msg.text}\n\n" + "\n".join(warnings))
@@ -627,6 +622,8 @@ class Grok(loader.Module):
                 return await utils.answer(message, self.strings["no_memory_to_fully_clear"])
             n = len(self.conversations)
             self.conversations.clear()
+            self.last_requests.clear()
+            self.pager_cache.clear()
             self._save_history_sync(False)
             await utils.answer(message, self.strings["memory_fully_cleared"].format(n))
 
@@ -667,10 +664,10 @@ class Grok(loader.Module):
 
         if not args_raw or args_raw == "-s":
             return await utils.answer(message, f"🤖 <b>Текущая модель:</b> <code>{self.config['model_name']}</code>")
-        model_name = args_raw.replace("-s", "").strip()
+        model_name = args_raw
         if model_name:
             self.config["model_name"] = model_name
-            await utils.answer(message, f"✅ Модель установлена: <code>{model_name}</code>")
+            await utils.answer(message, f"✅ Модель установлена: <code>{utils.escape_html(model_name)}</code>")
 
     @loader.command()
     async def gkprompt(self, message: Message):
@@ -827,6 +824,8 @@ class Grok(loader.Module):
                 return await utils.answer(message, self.strings["gch_usage"])
         try:
             count = int(count_str)
+            if not 1 <= count <= 500:
+                return await utils.answer(message, "Укажите от 1 до 500 сообщений.")
         except Exception:
             return await utils.answer(message, "❗️ Кол-во должно быть числом.")
         status_msg = await utils.answer(message, self.strings["gch_processing"].format(count))
@@ -904,13 +903,17 @@ class Grok(loader.Module):
     @loader.command()
     async def gkmemoff(self, message: Message):
         """— Отключить память в этом чате."""
-        self.memory_disabled_chats.add(str(utils.get_chat_id(message)))
+        cid = utils.get_chat_id(message)
+        self.memory_disabled_chats.add(str(cid))
+        self.set("memory_disabled", sorted(self.memory_disabled_chats))
+        self._forget_cache(cid)
         await utils.answer(message, "Память в этом чате отключена.")
 
     @loader.command()
     async def gkmemon(self, message: Message):
         """— Включить память в этом чате."""
         self.memory_disabled_chats.discard(str(utils.get_chat_id(message)))
+        self.set("memory_disabled", sorted(self.memory_disabled_chats))
         await utils.answer(message, "Память в этом чате включена.")
 
     @loader.command()
@@ -918,11 +921,12 @@ class Grok(loader.Module):
         """[N] — Удалить последние N пар сообщений из памяти."""
         try:
             n = int(utils.get_args_raw(message) or 1)
-        except Exception:
-            n = 1
+        except ValueError:
+            return await utils.answer(message, "Укажите целое число.")
         cid = utils.get_chat_id(message)
         hist = self._get_structured_history(cid)
         if n > 0 and len(hist) >= n * 2:
+            self._forget_cache(cid)
             self.conversations[str(cid)] = hist[: -n * 2]
             self._save_history_sync()
             await utils.answer(message, f"🧹 Удалено последних <b>{n}</b> пар сообщений.")
@@ -941,7 +945,7 @@ class Grok(loader.Module):
         if not found:
             await utils.answer(message, "Ничего не найдено.")
         else:
-            await utils.answer(message, "\n\n".join(found[:10]))
+            await utils.answer(message, utils.escape_html("\n\n".join(found[:10])))
 
     @loader.command()
     async def gkmemexport(self, message: Message):
@@ -974,12 +978,24 @@ class Grok(loader.Module):
             return await utils.answer(message, "Ответьте на json-файл с памятью.")
         gauto = "auto" in utils.get_args_raw(message)
         try:
-            f = await self.client.download_media(reply, bytes)
-            hist = json.loads(f)
-            if not isinstance(hist, list):
-                raise ValueError("Неверный формат.")
+            if reply.document.size > 4 * MAX_TEXT:
+                raise ValueError("Файл больше 4 МиБ.")
+            hist = json.loads(await self.client.download_media(reply, bytes))
+            if not isinstance(hist, list) or not hist or len(hist) % 2:
+                raise ValueError("Нужны пары вопрос-ответ.")
+            for index, entry in enumerate(hist):
+                if (not isinstance(entry, dict) or entry.get("role") != ("user", "assistant")[index % 2]
+                        or not isinstance(entry.get("content"), str)
+                        or type(entry.get("date", 0)) is not int
+                        or not 0 <= entry.get("date", 0) <= 32503680000):
+                    raise ValueError("Неверная запись истории.")
+            limit = self.config["max_history_length"]
+            if limit:
+                hist = hist[-2 * limit:]
             cid = utils.get_chat_id(message)
             target = self.gauto_conversations if gauto else self.conversations
+            if not gauto:
+                self._forget_cache(cid)
             target[str(cid)] = hist
             self._save_history_sync(gauto)
             await utils.answer(message, "Память успешно импортирована.")
@@ -1004,7 +1020,7 @@ class Grok(loader.Module):
             return
         if random.random() > self.config["impersonation_reply_chance"]:
             return
-        user_text, img_data, img_mime, warnings = await self._prepare_content(message)
+        user_text, img_data, img_mime, warnings = await self._prepare_content(message, custom_text=message.raw_text or "")
         if not user_text and not img_data:
             return
         resp = await self._send_to_grok(message=message, user_text=user_text, image_data=img_data, image_mime=img_mime, impersonation_mode=True)
@@ -1017,20 +1033,21 @@ class Grok(loader.Module):
                 pass
             async with message.client.action(cid, "typing"):
                 await asyncio.sleep(min(25.0, max(1.5, len(cln) * random.uniform(0.1, 0.25))))
-            await message.reply(cln)
+            if str(cid) in self.impersonation_chats:
+                await message.reply(cln, parse_mode=None)
 
     # ───────────────────── Inline/Callback ──────────────────────
 
     @loader.callback_handler()
     async def grok_callback_handler(self, call: InlineCall):
-        if not call.data.startswith("grok:"):
+        if not (call.data or "").startswith("grok:"):
             return
         parts = call.data.split(":")
         action = parts[1]
         if action == "noop":
             await call.answer()
             return
-        if action == "pg":
+        if action == "pg" and len(parts) == 4 and parts[3].isdecimal() and len(parts[3]) <= 6:
             uid = parts[2]
             page = int(parts[3])
             await self._render_page(uid, page, call)
@@ -1051,7 +1068,7 @@ class Grok(loader.Module):
         if uid in self.pager_cache:
             del self.pager_cache[uid]
         try:
-            await self.client.delete_messages(call.chat_id, call.message_id)
+            await call.delete()
         except Exception:
             try:
                 await call.edit("✔️ Сессия закрыта.", reply_markup=None)
@@ -1067,6 +1084,8 @@ class Grok(loader.Module):
         chunks = data["chunks"]
         total = data["total"]
         header = data.get("header", "")
+        if not 0 <= page_num < len(chunks):
+            return await entity.answer("Страница недоступна")
         raw_text_chunk = chunks[page_num]
         safe_text = self._markdown_to_html(raw_text_chunk)
         formatted_body = self._format_response_with_smart_separation(safe_text)
@@ -1078,7 +1097,7 @@ class Grok(loader.Module):
         if page_num < total - 1:
             nav_row.append({"text": "▶️", "data": f"grok:pg:{uid}:{page_num + 1}"})
         extra_row = [{"text": "❌ Закрыть", "callback": self._close_callback, "args": (uid,)}]
-        if data.get("chat_id") and data.get("msg_id"):
+        if f"{data['chat_id']}:{data['msg_id']}" in self.last_requests:
             extra_row.append({"text": "🔄", "callback": self._regenerate_callback, "args": (data["msg_id"], data["chat_id"])})
         buttons = [nav_row, extra_row]
         if isinstance(entity, Message):
@@ -1118,6 +1137,13 @@ class Grok(loader.Module):
         in_code_block = False
         current_code_lang = ""
         for line in text.split("\n"):
+            if len(line) >= limit - 16:
+                if current_lines:
+                    pages.append("\n".join(current_lines))
+                    current_lines = []
+                    current_len = 0
+                pages.extend(line[i:i + limit] for i in range(0, len(line), limit))
+                continue
             line_len = len(line) + 1
             stripped = line.strip()
             if stripped.startswith("```"):
@@ -1172,10 +1198,13 @@ class Grok(loader.Module):
         return "\n".join(reversed(lines))
 
     def _handle_error(self, e: Exception) -> str:
-        logger.exception("Grok execution error")
+        logger.warning("Grok: %s", type(e).__name__)
         if isinstance(e, asyncio.TimeoutError):
             return self.strings["api_timeout"]
         msg = str(e)
+        for secret in [*self.api_keys, self._get_proxy()]:
+            if secret:
+                msg = msg.replace(secret, "***")
         if "no_api_key" in msg:
             return self.strings["no_api_key"]
         if "invalid_api_key" in msg:

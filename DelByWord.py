@@ -1,186 +1,116 @@
 # meta developer: LidF1x.
 
-from .. import loader, utils
 import asyncio
 import re
+import time
+from functools import lru_cache
+from html import escape
+
+from .. import loader, utils
 
 try:
     import pymorphy3
+
     _morph = pymorphy3.MorphAnalyzer()
-    _MORPH_OK = True
-except ImportError:
-    _MORPH_OK = False
+except (ImportError, OSError):
+    _morph = None
 
-# Токенизация: только слова (без знаков препинания)
-_RE_WORD = re.compile(r"[а-яёa-z]+", re.IGNORECASE)
-
-# Батч для delete_messages (Telegram лимит — 100 за раз)
+_WORD = re.compile(r"[^\W\d_]+")
 _BATCH = 100
-# Обновлять прогресс каждые N сообщений
-_PROGRESS_STEP = 200
 
 
-def _lemma(word: str) -> str:
-    """Нормальная форма слова (если морфология доступна)."""
-    if not _MORPH_OK:
-        return word.lower()
-    return _morph.parse(word)[0].normal_form
+@lru_cache(maxsize=4096)
+def _lemma(word):
+    if _morph is None:
+        return word
+    parsed = _morph.parse(word)
+    return parsed[0].normal_form if parsed else word
 
 
-def _lemmas_of_query(query: str) -> set[str]:
-    """Леммы всех слов запроса."""
-    return {_lemma(w) for w in _RE_WORD.findall(query)}
+def _parse_query(raw):
+    """Фразу берём в кавычки, чтобы опечатка в лимите не расширяла поиск."""
+    match = re.fullmatch(r'(?:"([^"]+)"|([^"\s]+))(?:\s+([0-9]{1,9}))?', raw.strip())
+    if not match:
+        raise ValueError
+    phrase, word, number = match.groups()
+    query = (phrase or word).strip().casefold()
+    limit = int(number) if number else None
+    if not query or limit == 0:
+        raise ValueError
+    lemma = _lemma(query) if _morph and word and _WORD.fullmatch(word) else None
+    return query, lemma, limit
 
 
-def _msg_matches(text: str, query_lemmas: set[str], query_raw: str) -> bool:
-    """
-    Сообщение считается совпадением если:
-    - простое вхождение подстроки (для фраз / латиницы), ИЛИ
-    - пересечение лемм слов сообщения с леммами запроса (для морфологии).
-    """
-    low = text.lower()
-    # быстрый путь: прямое вхождение
-    if query_raw.lower() in low:
+def _msg_matches(text, query, lemma):
+    text = text.casefold()
+    if query in text:
         return True
-    if not _MORPH_OK:
-        return False
-    # морфологический путь
-    msg_lemmas = {_lemma(w) for w in _RE_WORD.findall(low)}
-    return bool(query_lemmas & msg_lemmas)
-
-
-async def _delete_batched(client, chat, ids: list[int]) -> int:
-    """Удаляет сообщения батчами по _BATCH, возвращает кол-во успешно удалённых."""
-    deleted = 0
-    for i in range(0, len(ids), _BATCH):
-        chunk = ids[i : i + _BATCH]
-        try:
-            await client.delete_messages(chat, chunk)
-            deleted += len(chunk)
-        except Exception:
-            pass  # часть могла уже быть удалена
-        await asyncio.sleep(0.05)  # небольшая пауза, чтобы не флудить
-    return deleted
+    return lemma is not None and any(_lemma(w) == lemma for w in _WORD.findall(text))
 
 
 @loader.tds
 class WordScanner(loader.Module):
-    """Сканирует и удаляет сообщения по слову (с морфологией)"""
+    """Поиск по подстроке или фразе. Для одиночного слова доступна морфология."""
 
     strings = {
         "name": "WordScanner",
-        "no_word": "😿 Укажи слово для поиска!",
-        "scanning": (
-            "🔍 Сканирую... проверено <b>{checked}</b> сообщ."
-            " | найдено <b>{found}</b>"
-            "{morph_hint}"
-        ),
-        "found": (
-            "✅ Готово! Найдено <b>{found}</b> из <b>{checked}</b> сообщений."
-            "{morph_hint}"
-        ),
-        "deleting": "🔥 Удаляю <b>{}</b> сообщений...",
-        "deleted": "🗑 Удалено <b>{deleted}</b> из <b>{total}</b> найденных.",
-        "no_found": "🤷 Сообщений с <code>{}</code> не найдено.",
-        "morph_on": "\n<i>🧠 Морфология вкл., формы: {}</i>",
-        "morph_off": "\n<i>⚠️ pymorphy3 не установлен — только точное совпадение</i>",
+        "usage": 'Укажи слово или фразу в кавычках и необязательный лимит больше нуля. '
+                 'Пример: <code>.findbw "два слова" 500</code>.',
     }
 
-    async def _scan(
-        self,
-        message,
-        word: str,
-        limit: int | None,
-        live: bool = True,
-    ) -> list[int]:
-        """
-        Сканирует чат, возвращает список id сообщений.
-        live=True — обновляет сообщение во время сканирования.
-        """
-        chat = message.chat_id
-        query_lemmas = _lemmas_of_query(word)
+    async def _scan(self, message, delete):
+        try:
+            query, lemma, limit = _parse_query(utils.get_args_raw(message))
+        except ValueError:
+            return await utils.answer(message, self.strings("usage"))
 
-        morph_hint = ""
-        if _MORPH_OK:
-            sample = ", ".join(sorted(query_lemmas)[:5])
-            morph_hint = self.strings("morph_on").format(sample)
-        else:
-            morph_hint = self.strings("morph_off")
-
-        ids: list[int] = []
+        hint = f"Формы слова <code>{escape(lemma)}</code> и подстрока" if lemma else "По подстроке"
+        chat, before = message.chat_id, message.id
+        status = await utils.answer(message, f"🔍 Сканирую… {hint}")
         checked = 0
+        ids = []
+        updated = time.monotonic()
+        try:
+            async for msg in message.client.iter_messages(chat, offset_id=before, limit=limit):
+                if msg.id >= before:
+                    continue
+                checked += 1
+                text = getattr(msg, "raw_text", None) or getattr(msg, "message", None)
+                if text and _msg_matches(text, query, lemma):
+                    ids.append(msg.id)
+                if checked % 200 == 0 and time.monotonic() - updated >= 3:
+                    await utils.answer(status, f"🔍 Проверено {checked}, найдено {len(ids)}. {hint}")
+                    updated = time.monotonic()
+        except Exception as exc:
+            return await utils.answer(
+                status, f"⚠️ Сканирование прервано ({type(exc).__name__}). Удаление не начато."
+            )
 
-        async for msg in self.client.iter_messages(chat, limit=limit):
-            text = getattr(msg, "text", None) or getattr(msg, "message", None)
-            if isinstance(text, str) and _msg_matches(text, query_lemmas, word):
-                ids.append(msg.id)
-            checked += 1
+        if not delete or not ids:
+            return await utils.answer(
+                status, f"🔍 Найдено <b>{len(ids)}</b> из <b>{checked}</b> сообщений. {hint}."
+            )
 
-            if live and checked % _PROGRESS_STEP == 0:
-                await utils.answer(
-                    message,
-                    self.strings("scanning").format(
-                        checked=checked,
-                        found=len(ids),
-                        morph_hint=morph_hint,
-                    ),
+        await utils.answer(status, f"🔥 Удаляю <b>{len(ids)}</b> сообщений…")
+        deleted = 0
+        for index in range(0, len(ids), _BATCH):
+            chunk = ids[index:index + _BATCH]
+            try:
+                await message.client.delete_messages(chat, chunk)
+            except Exception as exc:
+                return await utils.answer(
+                    status, f"⚠️ Остановлено ({type(exc).__name__}). Удалено {deleted} из {len(ids)}."
                 )
-
-        return ids, checked, morph_hint
+            deleted += len(chunk)
+            if deleted < len(ids):
+                await asyncio.sleep(0.1)
+        await utils.answer(status, f"🗑 Удалено <b>{deleted}</b> из <b>{len(ids)}</b> найденных.")
 
     async def findbwcmd(self, message):
-        """.findbw <слово> [лимит] — ищет сообщения (морфология)"""
-        args = utils.get_args_raw(message).split()
-        if not args:
-            await utils.answer(message, self.strings("no_word"))
-            return
+        """<слово или "фраза"> [лимит] — проверить число совпадений."""
+        await self._scan(message, delete=False)
 
-        word = args[0]
-        limit = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
-
-        await utils.answer(
-            message,
-            self.strings("scanning").format(checked=0, found=0, morph_hint=""),
-        )
-
-        ids, checked, morph_hint = await self._scan(message, word, limit, live=True)
-
-        await utils.answer(
-            message,
-            self.strings("found").format(
-                found=len(ids),
-                checked=checked,
-                morph_hint=morph_hint,
-            ),
-        )
-
+    @loader.owner
     async def delbwcmd(self, message):
-        """.delbw <слово> [лимит] — удаляет сообщения с этим словом (морфология)"""
-        args = utils.get_args_raw(message).split()
-        if not args:
-            await utils.answer(message, self.strings("no_word"))
-            return
-
-        word = args[0]
-        limit = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
-
-        await utils.answer(
-            message,
-            self.strings("scanning").format(checked=0, found=0, morph_hint=""),
-        )
-
-        ids, checked, morph_hint = await self._scan(message, word, limit, live=True)
-
-        if not ids:
-            await utils.answer(message, self.strings("no_found").format(word))
-            return
-
-        await utils.answer(message, self.strings("deleting").format(len(ids)))
-
-        deleted = await _delete_batched(self.client, message.chat_id, ids)
-
-        await utils.answer(
-            message,
-            self.strings("deleted").format(deleted=deleted, total=len(ids)),
-    )
-                        
+        """<слово или "фраза"> [лимит] — удалить совпадения. Предпросмотр через .findbw."""
+        await self._scan(message, delete=True)

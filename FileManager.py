@@ -4,7 +4,9 @@ import shutil
 import time
 import mimetypes
 import zipfile
-import tarfile
+import tempfile
+import uuid
+from html import escape
 import hashlib
 import json
 import stat
@@ -13,10 +15,9 @@ import grp
 import subprocess
 import asyncio
 import signal
-import threading
 from pathlib import Path
 from datetime import datetime
-from telethon.tl.types import Message, DocumentAttributeFilename
+from telethon.tl.types import Message
 from .. import loader, utils
 
 @loader.tds
@@ -74,7 +75,7 @@ class FileManagerMod(loader.Module):
         "permission_mode": "🔧 Права: {mode}",
         "file_type": "📄 Тип: {type}",
         "file_hash": "🔐 MD5: {hash}",
-        "symlink_target": "🔗 Ссылка на: {target}",
+        "symlink_target": "🔗 Ссылка на: {escape(target)}",
         "hidden_files_shown": "👁️ Скрытые файлы показаны",
         "hidden_files_hidden": "🙈 Скрытые файлы скрыты",
         "sort_changed": "📊 Сортировка изменена: {sort}",
@@ -89,7 +90,6 @@ class FileManagerMod(loader.Module):
         "settings_saved": "⚙️ Настройки сохранены",
         "theme_changed": "🎨 Тема изменена",
         "link_created": "🔗 Ссылка создана",
-        "encrypted": "🔐 Файл зашифрован",
         "terminal_opened": "💻 Терминал открыт",
         "terminal_closed": "❌ Терминал закрыт",
         "command_executed": "✅ Команда выполнена",
@@ -197,7 +197,6 @@ class FileManagerMod(loader.Module):
         self.clipboard = {}
         self.favorites = {}
         self.recent_files = {}
-        self.file_history = {}
         self.selection = {}
         self.sort_order = {}
         self.page_offset = {}
@@ -211,7 +210,7 @@ class FileManagerMod(loader.Module):
         self.terminal_mode = {}
         self.script_processes = {}
         self.process_monitors = {}
-        self.upload_pending = {} # Флаг для отслеживания ожидания загрузки файла
+        self._paste_lock = asyncio.Lock()
 
         self.dangerous_commands = {
             'rm -rf', 'format', 'fdisk', 'mkfs', 'dd', 'halt', 'reboot', 'shutdown',
@@ -240,9 +239,8 @@ class FileManagerMod(loader.Module):
     async def _init_file_manager(self):
         """Инициализация файлового менеджера"""
         try:
-            start_path = self.config["start_path"]
-            if not os.path.exists(start_path):
-                self.config["start_path"] = os.path.expanduser("~")
+            start_path = os.path.abspath(os.path.expanduser(self.config["start_path"]))
+            self.config["start_path"] = start_path if os.path.isdir(start_path) else os.path.expanduser("~")
 
             self.trash_path = os.path.join(os.path.expanduser("~"), ".hikka_trash")
             os.makedirs(self.trash_path, exist_ok=True)
@@ -255,6 +253,14 @@ class FileManagerMod(loader.Module):
 
             await self._load_favorites()
             await self._load_history()
+            stored = self.get("trash", [])
+            self.trash_bin[self.tg_id] = [
+                item for item in stored if isinstance(item, dict)
+                and isinstance(item.get("trash_path"), str)
+                and os.path.dirname(item["trash_path"]) == self.trash_path
+                and os.path.basename(item["trash_path"]) not in ("", ".", "..")
+                and os.path.lexists(item["trash_path"])
+            ]
 
         except Exception as e:
             print(f"Ошибка инициализации файлового менеджера: {e}")
@@ -286,7 +292,7 @@ class FileManagerMod(loader.Module):
                 with open(self.history_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                     for chat_id, history in data.items():
-                        self.file_history[int(chat_id)] = history
+                        self.recent_files[int(chat_id)] = history[:10]
         except Exception as e:
             print(f"Ошибка загрузки истории: {e}")
 
@@ -294,15 +300,19 @@ class FileManagerMod(loader.Module):
         """Сохранить историю"""
         try:
             with open(self.history_file, 'w', encoding='utf-8') as f:
-                data = {str(k): v for k, v in self.file_history.items()}
+                data = {str(k): v for k, v in self.recent_files.items()}
                 json.dump(data, f, ensure_ascii=False, indent=2)
         except Exception as e:
             print(f"Ошибка сохранения истории: {e}")
 
     @loader.command(ru_doc="Открыть файловый менеджер")
+    @loader.owner
     async def fm(self, message: Message):
-        """Открыть файловый менеджер"""
+        """Открыть файловый менеджер в Избранном."""
         chat_id = message.chat_id
+        if chat_id != self.tg_id or message.sender_id != self.tg_id:
+            return await utils.answer(message, "🔒 Файловый менеджер доступен только в Избранном.")
+        self.user_input.pop(chat_id, None)
 
         if chat_id not in self.current_dirs:
             self.current_dirs[chat_id] = self.config["start_path"]
@@ -315,11 +325,8 @@ class FileManagerMod(loader.Module):
                 self.favorites[chat_id] = []
             if chat_id not in self.recent_files:
                 self.recent_files[chat_id] = []
-            if chat_id not in self.file_history:
-                self.file_history[chat_id] = []
             if chat_id not in self.command_history:
                 self.command_history[chat_id] = []
-            self.upload_pending[chat_id] = False # Инициализация флага
 
         await self._show_file_manager(message, chat_id)
 
@@ -330,13 +337,16 @@ class FileManagerMod(loader.Module):
         try:
             items = await self._get_directory_contents(current_path, chat_id)
 
-            text = self.strings["current_dir"].format(path=current_path)
+            self.user_input.pop(chat_id, None)
+            visible = {item["path"] for item in items}
+            self.selection[chat_id] = [p for p in self.selection[chat_id] if p in visible]
+            text = self.strings["current_dir"].format(path=escape(current_path))
 
             if os.path.exists(current_path):
                 disk_usage = shutil.disk_usage(current_path)
                 total = disk_usage.total
                 used = disk_usage.used
-                percent = int((used / total) * 100)
+                percent = int(used * 100 / total) if total else 0
                 text += f"\n{self.strings['disk_usage'].format(used=self._format_size(used), total=self._format_size(total), percent=percent)}"
 
             text += f"\n📊 Элементов: {len(items)}"
@@ -352,48 +362,35 @@ class FileManagerMod(loader.Module):
             await utils.answer(message, text, reply_markup=buttons)
 
         except PermissionError:
-            await utils.answer(message, self.strings["access_denied"].format(path=current_path))
+            await utils.answer(message, self.strings["access_denied"].format(path=escape(current_path)))
         except Exception as e:
-            await utils.answer(message, self.strings["error"].format(error=str(e)))
+            await utils.answer(message, self.strings["error"].format(error=escape(str(e))))
 
     async def _get_directory_contents(self, path, chat_id):
         """Получить содержимое папки"""
-        try:
-            items = []
-            show_hidden = self.config["show_hidden"]
+        items = await asyncio.to_thread(self._read_directory, path, self.config["show_hidden"])
+        return await self._sort_items(items, chat_id)
 
-            with os.scandir(path) as entries:
-                for entry in entries:
-                    if not show_hidden and entry.name.startswith('.'):
-                        continue
-
-                    item_info = {
+    @staticmethod
+    def _read_directory(path, show_hidden):
+        items = []
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if not show_hidden and entry.name.startswith("."):
+                    continue
+                try:
+                    details = entry.stat(follow_symlinks=False)
+                    items.append({
                         "name": entry.name,
                         "path": entry.path,
                         "is_dir": entry.is_dir(),
-                        "size": 0,
-                        "modified": 0,
-                        "is_symlink": entry.is_symlink()
-                    }
-
-                    try:
-                        stat = entry.stat()
-                        item_info["size"] = stat.st_size
-                        item_info["modified"] = stat.st_mtime
-                        item_info["mode"] = stat.st_mode
-                        item_info["uid"] = stat.st_uid
-                        item_info["gid"] = stat.st_gid
-                    except:
-                        pass
-
-                    items.append(item_info)
-
-            items = await self._sort_items(items, chat_id)
-            return items
-
-        except Exception as e:
-            print(f"Ошибка чтения папки {path}: {e}")
-            return []
+                        "is_symlink": entry.is_symlink(),
+                        "size": details.st_size,
+                        "modified": details.st_mtime,
+                    })
+                except OSError:
+                    continue  # Запись могла исчезнуть во время чтения каталога.
+        return items
 
     async def _sort_items(self, items, chat_id):
         """Сортировка элементов"""
@@ -423,8 +420,11 @@ class FileManagerMod(loader.Module):
     async def _create_file_buttons(self, items, chat_id):
         """Создать кнопки для файлов и папок"""
         buttons = []
-        page_size = self.config["items_per_page"]
-        page_offset = self.page_offset[chat_id]
+        # Оставляем место для навигации и действий в inline-клавиатуре.
+        page_size = min(self.config["items_per_page"], 35)
+        last_page = max(0, (len(items) - 1) // page_size)
+        page_offset = max(0, min(self.page_offset[chat_id], last_page))
+        self.page_offset[chat_id] = page_offset
 
         start_idx = page_offset * page_size
         end_idx = start_idx + page_size
@@ -457,21 +457,11 @@ class FileManagerMod(loader.Module):
             if item["is_symlink"]:
                 button_text += " 🔗"
 
-            file_action_buttons = [
-                {"text": button_text, "callback": callback, "args": (chat_id, item["path"])}
-            ]
-            if selected:
-                # Кнопка удаления
-                file_action_buttons.append(
-                    {"text": "🗑️", "callback": self.delete_item, "args": (chat_id, item["path"])}
-                )
-                # Новая кнопка: Очистить содержимое (только для папок)
-                if item["is_dir"]:
-                    file_action_buttons.append(
-                        {"text": "🧹", "callback": self.clear_folder_content, "args": (chat_id, item["path"])}
-                    )
-
-            buttons.append(file_action_buttons)
+            buttons.append([
+                {"text": button_text, "callback": callback, "args": (chat_id, item["path"])},
+                {"text": "☑️" if selected else "⬜", "callback": self.toggle_item,
+                 "args": (chat_id, item["path"])},
+            ])
 
         if len(items) > page_size:
             pagination_buttons = []
@@ -494,6 +484,16 @@ class FileManagerMod(loader.Module):
             buttons.append(pagination_buttons)
 
         return buttons
+
+    async def toggle_item(self, call, chat_id, path):
+        if os.path.dirname(path) != self.current_dirs[chat_id] or not os.path.lexists(path):
+            return await call.answer("Список изменился. Обновите папку.")
+        items = self.selection[chat_id]
+        if path in items:
+            items.remove(path)
+        else:
+            items.append(path)
+        await self._show_file_manager(call, chat_id)
 
     async def _create_navigation_buttons(self, chat_id):
         """Создать кнопки навигации и управления"""
@@ -546,6 +546,11 @@ class FileManagerMod(loader.Module):
                 {"text": "✅ Выбрать все", "callback": self.select_all, "args": (chat_id,)}
             )
         buttons.append(selection_row)
+        if len(self.selection[chat_id]) == 1:
+            selected = self.selection[chat_id][0]
+            if os.path.isdir(selected) and not os.path.islink(selected):
+                buttons.append([{"text": "🧹 Очистить папку", "callback": self.clear_folder_content,
+                                 "args": (chat_id, selected)}])
 
         mode_row = []
 
@@ -678,18 +683,17 @@ class FileManagerMod(loader.Module):
                 self.current_dirs[chat_id] = folder_path
                 self.page_offset[chat_id] = 0
 
-                if chat_id not in self.recent_files:
-                    self.recent_files[chat_id] = []
-                if folder_path not in self.recent_files[chat_id]:
-                    self.recent_files[chat_id].insert(0, folder_path)
-                    self.recent_files[chat_id] = self.recent_files[chat_id][:10]
-
-                await self._save_history()
+                await self._remember(chat_id, folder_path)
                 await self._show_file_manager(call, chat_id)
             else:
                 await call.answer(self.strings["access_denied"].format(path=folder_path))
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
+
+    async def _remember(self, chat_id, path):
+        previous = self.recent_files.get(chat_id, [])
+        self.recent_files[chat_id] = [path] + [item for item in previous if item != path][:9]
+        await self._save_history()
 
     async def file_actions(self, call, chat_id, file_path):
         """Показать действия для файла"""
@@ -702,8 +706,9 @@ class FileManagerMod(loader.Module):
             file_size = file_stat.st_size
             file_name = os.path.basename(file_path)
 
+            await self._remember(chat_id, file_path)
             info_text = self.strings["file_info"].format(
-                name=file_name,
+                name=escape(file_name),
                 size=self._format_size(file_size),
                 modified=self._format_date(file_stat.st_mtime)
             )
@@ -731,7 +736,6 @@ class FileManagerMod(loader.Module):
             buttons.extend([
                 [
                     {"text": "🔒 Права", "callback": self.change_permissions, "args": (chat_id, file_path)},
-                    {"text": "🔐 Шифровать", "callback": self.encrypt_file, "args": (chat_id, file_path)},
                     {"text": "📦 Архивировать", "callback": self.archive_file, "args": (chat_id, file_path)}
                 ],
                 [
@@ -748,7 +752,7 @@ class FileManagerMod(loader.Module):
             await call.edit(info_text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def run_python_script(self, call, chat_id, file_path):
         """Запустить Python скрипт"""
@@ -797,7 +801,7 @@ class FileManagerMod(loader.Module):
                     del self.script_processes[chat_id]
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def check_python_syntax(self, call, chat_id, file_path):
         """Проверить синтаксис Python файла"""
@@ -822,7 +826,7 @@ class FileManagerMod(loader.Module):
                 await call.answer(self.strings["syntax_error"] + f"\n<pre>{error}</pre>")
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def open_terminal(self, call, chat_id):
         """Открыть терминал"""
@@ -876,7 +880,7 @@ class FileManagerMod(loader.Module):
             await call.edit(session_info, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def terminal_command(self, call, chat_id, command):
         """Выполнить команду в терминале"""
@@ -950,7 +954,7 @@ class FileManagerMod(loader.Module):
                     del self.running_processes[chat_id]
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def _handle_cd_command(self, call, chat_id, command):
         """Обработать команду cd"""
@@ -980,7 +984,7 @@ class FileManagerMod(loader.Module):
                 await call.answer(f"❌ Папка не найдена: {new_dir}")
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     def _is_dangerous_command(self, command):
         """Проверить, является ли команда опасной"""
@@ -1018,7 +1022,7 @@ class FileManagerMod(loader.Module):
 
         self.user_input[chat_id] = {
             "action": "enter_command",
-            "timestamp": time.time()
+            "timestamp": time.monotonic()
         }
 
         buttons = [
@@ -1062,7 +1066,7 @@ class FileManagerMod(loader.Module):
             await call.edit(text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def clear_command_history(self, call, chat_id):
         """Очистить историю команд"""
@@ -1110,7 +1114,7 @@ class FileManagerMod(loader.Module):
                 await call.answer(f"❌ Ошибка получения процессов: {stderr}")
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def kill_process(self, call, chat_id):
         """Убить процесс"""
@@ -1118,7 +1122,7 @@ class FileManagerMod(loader.Module):
 
         self.user_input[chat_id] = {
             "action": "kill_process",
-            "timestamp": time.time()
+            "timestamp": time.monotonic()
         }
 
         buttons = [
@@ -1196,7 +1200,7 @@ class FileManagerMod(loader.Module):
             await call.edit(system_info, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def show_terminal_help(self, call, chat_id):
         """Показать помощь по терминалу"""
@@ -1281,7 +1285,7 @@ class FileManagerMod(loader.Module):
             )
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def view_file(self, call, chat_id, file_path):
         """Просмотр файла"""
@@ -1296,18 +1300,18 @@ class FileManagerMod(loader.Module):
                 await call.answer("👁️ Предварительный просмотр недоступен для этого типа файла")
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def _view_text_file(self, call, chat_id, file_path):
         """Просмотр текстового файла"""
         try:
             with open(file_path, 'r', encoding='utf-8') as f:
-                content = f.read(2000)
+                content = f.read(2001)
 
-            if len(content) >= 2000:
-                content += "\n... (файл обрезан)"
+            if len(content) > 2000:
+                content = content[:2000] + "\n... (файл обрезан)"
 
-            text = f"📄 <b>{os.path.basename(file_path)}</b>\n\n<pre>{content}</pre>"
+            text = f"📄 <b>{escape(os.path.basename(file_path))}</b>\n\n<pre>{escape(content)}</pre>"
 
             buttons = [
                 [
@@ -1324,7 +1328,7 @@ class FileManagerMod(loader.Module):
         except UnicodeDecodeError:
             await call.answer("❌ Не удается прочитать файл как текст")
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def _view_image_file(self, call, chat_id, file_path):
         """Просмотр изображения"""
@@ -1344,7 +1348,7 @@ class FileManagerMod(loader.Module):
             )
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def edit_file(self, call, chat_id, file_path):
         """Редактировать файл"""
@@ -1353,17 +1357,17 @@ class FileManagerMod(loader.Module):
 
             if file_ext in ['.txt', '.py', '.js', '.html', '.css', '.json', '.xml', '.yml', '.yaml', '.ini', '.cfg', '.conf', '.log']:
                 with open(file_path, 'r', encoding='utf-8') as f:
-                    content = f.read()
+                    content = f.read(4001)
 
                 if len(content) > 4000:
                     await call.answer("❌ Файл слишком большой для редактирования")
                     return
 
-                text = f"✏️ <b>Редактирование: {os.path.basename(file_path)}</b>\n\n"
+                text = f"✏️ <b>Редактирование: {escape(os.path.basename(file_path))}</b>\n\n"
                 text += "Отправьте новое содержимое файла:"
 
                 self.user_input[chat_id] = {
-                    "action": "edit_file",
+                    "action": "edit_file", "timestamp": time.monotonic(),
                     "file_path": file_path,
                     "original_content": content
                 }
@@ -1380,58 +1384,70 @@ class FileManagerMod(loader.Module):
                 await call.answer("❌ Редактирование недоступно для этого типа файла")
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def copy_file(self, call, chat_id, file_path):
         """Копировать файл"""
-        self.clipboard[chat_id] = {"action": "copy", "path": file_path}
+        self.clipboard[chat_id] = {"action": "copy", "paths": [file_path]}
         file_name = os.path.basename(file_path)
         await call.answer(f"📋 Файл скопирован: {file_name}")
 
     async def cut_file(self, call, chat_id, file_path):
         """Вырезать файл"""
-        self.clipboard[chat_id] = {"action": "move", "path": file_path}
+        self.clipboard[chat_id] = {"action": "move", "paths": [file_path]}
         file_name = os.path.basename(file_path)
         await call.answer(f"✂️ Файл вырезан: {file_name}")
 
+    @staticmethod
+    def _paste_one(source, dest_dir, move):
+        destination = os.path.join(dest_dir, os.path.basename(source))
+        if os.path.lexists(destination):
+            raise FileExistsError(destination)
+        if os.path.isdir(source) and not os.path.islink(source):
+            real_source = os.path.realpath(source)
+            if os.path.commonpath([real_source, os.path.realpath(dest_dir)]) == real_source:
+                raise ValueError("Нельзя вставить папку в себя")
+        if move:
+            shutil.move(source, destination)
+        elif os.path.islink(source):
+            os.symlink(os.readlink(source), destination)
+        elif os.path.isdir(source):
+            shutil.copytree(source, destination, symlinks=True)
+        elif os.path.isfile(source):
+            with open(source, "rb") as src, open(destination, "xb") as dest:
+                try:
+                    shutil.copyfileobj(src, dest)
+                    shutil.copystat(source, destination)
+                except OSError:
+                    os.unlink(destination)
+                    raise
+        else:
+            raise ValueError("Необычный тип файла")
+
     async def paste_file(self, call, chat_id):
-        """Вставить файл"""
-        try:
-            if chat_id not in self.clipboard or not self.clipboard[chat_id]:
-                await call.answer(self.strings["nothing_to_paste"])
-                return
-
-            clipboard_data = self.clipboard[chat_id]
-            source_path = clipboard_data["path"]
-            action = clipboard_data["action"]
-
-            if not os.path.exists(source_path):
-                await call.answer(self.strings["file_not_found"].format(path=source_path))
-                return
-
-            dest_dir = self.current_dirs[chat_id]
-            file_name = os.path.basename(source_path)
-            dest_path = os.path.join(dest_dir, file_name)
-
-            if os.path.exists(dest_path):
-                await call.answer(self.strings["file_exists"])
-                return
-
-            if action == "copy":
-                if os.path.isdir(source_path):
-                    shutil.copytree(source_path, dest_path)
+        """Вставить один файл или выделение, не перезаписывая совпадения."""
+        if self._paste_lock.locked():
+            return await call.answer("Вставка уже выполняется.")
+        async with self._paste_lock:
+            clipboard = self.clipboard.get(chat_id)
+            if not clipboard:
+                return await call.answer(self.strings["nothing_to_paste"])
+            move = clipboard["action"] == "move"
+            destination = self.current_dirs[chat_id]
+            skipped = []
+            paths = clipboard["paths"]
+            for source in paths:
+                try:
+                    await asyncio.to_thread(self._paste_one, source, destination, move)
+                except (OSError, ValueError, shutil.Error):
+                    skipped.append(source)
+            if move and self.clipboard.get(chat_id) is clipboard:
+                if skipped:
+                    clipboard["paths"] = skipped
                 else:
-                    shutil.copy2(source_path, dest_path)
-                await call.answer(self.strings["file_copied"].format(name=file_name))
-            elif action == "move":
-                shutil.move(source_path, dest_path)
-                await call.answer(self.strings["file_moved"].format(name=file_name))
-                self.clipboard[chat_id] = {}
-
+                    self.clipboard.pop(chat_id, None)
+            await call.answer(f"Вставлено: {len(paths) - len(skipped)}. Пропущено: {len(skipped)}.")
             await self._show_file_manager(call, chat_id)
-
-        except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
 
     async def clear_clipboard(self, call, chat_id):
         """Очистить буфер обмена"""
@@ -1442,11 +1458,11 @@ class FileManagerMod(loader.Module):
         """Переименовать файл"""
         try:
             file_name = os.path.basename(file_path)
-            text = f"📝 <b>Переименование: {file_name}</b>\n\n"
+            text = f"📝 <b>Переименование: {escape(file_name)}</b>\n\n"
             text += self.strings["rename_prompt"]
 
             self.user_input[chat_id] = {
-                "action": "rename_file",
+                "action": "rename_file", "timestamp": time.monotonic(),
                 "file_path": file_path,
                 "original_name": file_name
             }
@@ -1460,77 +1476,71 @@ class FileManagerMod(loader.Module):
             await call.edit(text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
+
+    @staticmethod
+    def _unlink(path):
+        if os.path.islink(path) or not os.path.isdir(path):
+            os.unlink(path)
+        else:
+            shutil.rmtree(path)
+
+    def _store_trash(self, chat_id):
+        self.set("trash", self.trash_bin.get(chat_id, []))
+
+    async def _remove_item(self, chat_id, path):
+        if os.path.realpath(os.path.dirname(path)) == os.path.realpath(self.trash_path):
+            raise ValueError("Используйте меню корзины")
+        if not self.config["enable_trash"]:
+            await asyncio.to_thread(self._unlink, path)
+            return
+        destination = os.path.join(self.trash_path, uuid.uuid4().hex)
+        await asyncio.to_thread(shutil.move, path, destination)
+        self.trash_bin.setdefault(chat_id, []).insert(0, {
+            "original_path": path, "trash_path": destination,
+            "deleted_time": time.time(), "name": os.path.basename(path),
+        })
+        self._store_trash(chat_id)
 
     async def delete_item(self, call, chat_id, item_path):
-        """Удалить выбранный элемент (файл или папку)"""
-        try:
-            item_name = os.path.basename(item_path)
+        await self._confirm_delete(call, chat_id, (item_path,))
 
-            if self.config["enable_trash"]:
-                trash_path = os.path.join(self.trash_path, f"{int(time.time())}_{item_name}")
-                shutil.move(item_path, trash_path)
+    async def _confirm_delete(self, call, chat_id, paths):
+        if not paths:
+            return await call.answer("Нет выбранных файлов.")
+        mode = "в корзину" if self.config["enable_trash"] else "безвозвратно"
+        names = "\n".join(escape(os.path.basename(p)[:80]) for p in paths[:8])
+        await call.edit(
+            f"Удалить {mode} ({len(paths)})?\n<pre>{names}</pre>",
+            reply_markup=[[
+                {"text": "Удалить", "callback": self._delete_confirmed,
+                 "args": (chat_id, paths, self.config["enable_trash"])},
+                {"text": "Отмена", "callback": self.back_to_folder, "args": (chat_id,)},
+            ]],
+        )
 
-                if chat_id not in self.trash_bin:
-                    self.trash_bin[chat_id] = []
-                self.trash_bin[chat_id].append({
-                    "original_path": item_path,
-                    "trash_path": trash_path,
-                    "deleted_time": time.time(),
-                    "name": item_name
-                })
-
-                await call.answer(self.strings["file_deleted"].format(name=item_name))
-            else:
-                if os.path.isdir(item_path):
-                    shutil.rmtree(item_path)
-                else:
-                    os.remove(item_path)
-                await call.answer(self.strings["file_deleted"].format(name=item_name))
-
-            await self.back_to_folder(call, chat_id)
-
-        except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+    async def _delete_confirmed(self, call, chat_id, paths, trash):
+        if trash != self.config["enable_trash"]:
+            return await call.answer("Настройка корзины изменилась. Повторите действие.")
+        deleted = 0
+        for path in paths:
+            try:
+                await self._remove_item(chat_id, path)
+            except (OSError, ValueError, shutil.Error):
+                continue
+            deleted += 1
+        await call.answer(f"Удалено: {deleted} из {len(paths)}")
+        await self.back_to_folder(call, chat_id)
 
     async def clear_folder_content(self, call, chat_id, folder_path):
-        """Очистить содержимое папки"""
+        """Подтверждаем только те элементы, которые были в папке при нажатии."""
+        if os.path.islink(folder_path):
+            return await call.answer("Нельзя очищать папку по ссылке.")
         try:
-            folder_name = os.path.basename(folder_path)
-            confirm_text = f"🧹 Вы уверены, что хотите очистить содержимое папки <b>{folder_name}</b>?\nЭто действие нельзя отменить."
-
-            buttons = [
-                [
-                    {"text": "✅ Очистить", "callback": self._perform_clear_folder_content, "args": (chat_id, folder_path)},
-                    {"text": "❌ Отмена", "callback": self.back_to_folder, "args": (chat_id,)}
-                ]
-            ]
-            await call.edit(confirm_text, reply_markup=buttons)
-
-        except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
-
-    async def _perform_clear_folder_content(self, call, chat_id, folder_path):
-        """Выполнить очистку содержимого папки"""
-        try:
-            deleted_count = 0
-            for item_name in os.listdir(folder_path):
-                item_path = os.path.join(folder_path, item_name)
-                try:
-                    if os.path.isfile(item_path):
-                        os.remove(item_path)
-                    elif os.path.isdir(item_path):
-                        shutil.rmtree(item_path)
-                    deleted_count += 1
-                except Exception as e:
-                    print(f"Ошибка удаления {item_path}: {e}")
-
-            await call.answer(f"🧹 Содержимое папки {os.path.basename(folder_path)} очищено. Удалено элементов: {deleted_count}")
-            await self.back_to_folder(call, chat_id)
-
-        except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
-
+            paths = tuple(os.path.join(folder_path, name) for name in os.listdir(folder_path))
+        except OSError:
+            return await call.answer("Не удалось прочитать папку.")
+        await self._confirm_delete(call, chat_id, paths)
 
     async def create_folder(self, call, chat_id):
         """Создать новую папку"""
@@ -1539,7 +1549,7 @@ class FileManagerMod(loader.Module):
             text += self.strings["create_folder_name"]
 
             self.user_input[chat_id] = {
-                "action": "create_folder",
+                "action": "create_folder", "timestamp": time.monotonic(),
                 "parent_path": self.current_dirs[chat_id]
             }
 
@@ -1552,18 +1562,19 @@ class FileManagerMod(loader.Module):
             await call.edit(text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def upload_file(self, call, chat_id):
         """Загрузить файл"""
         text = "📤 <b>Загрузка файла</b>\n\n"
         text += self.strings["upload_file"]
-        text += f"\n\n📁 Текущая папка: <code>{self.current_dirs[chat_id]}</code>"
+        text += f"\n\n📁 Текущая папка: <code>{escape(self.current_dirs[chat_id])}</code>"
 
         # Устанавливаем флаг ожидания загрузки
         self.user_input[chat_id] = {
             "action": "upload_file",
-            "timestamp": time.time()
+            "parent_path": self.current_dirs[chat_id],
+            "timestamp": time.monotonic()
         }
 
         buttons = [
@@ -1581,7 +1592,7 @@ class FileManagerMod(loader.Module):
             text += self.strings["search_query"]
 
             self.user_input[chat_id] = {
-                "action": "search_files",
+                "action": "search_files", "timestamp": time.monotonic(),
                 "search_path": self.current_dirs[chat_id]
             }
 
@@ -1594,31 +1605,30 @@ class FileManagerMod(loader.Module):
             await call.edit(text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def _perform_search(self, chat_id, query):
-        """Выполнить поиск"""
-        try:
-            search_path = self.current_dirs[chat_id]
+        path = self.current_dirs[chat_id]
+        show_hidden = self.config["show_hidden"]
+        needle = query.casefold()
+
+        def search():
             results = []
-
-            for root, dirs, files in os.walk(search_path):
-                for file in files:
-                    if query.lower() in file.lower():
-                        file_path = os.path.join(root, file)
-                        results.append(file_path)
-
-                for dir in dirs:
-                    if query.lower() in dir.lower():
-                        dir_path = os.path.join(root, dir)
-                        results.append(dir_path)
-
-            self.search_results[chat_id] = results
+            for root, dirs, files in os.walk(path):
+                if not show_hidden:
+                    dirs[:] = [name for name in dirs if not name.startswith(".")]
+                for name in dirs + files:
+                    if not show_hidden and name.startswith("."):
+                        continue
+                    if needle in name.casefold():
+                        results.append(os.path.join(root, name))
+                        if len(results) == 1000:
+                            return results
             return results
 
-        except Exception as e:
-            print(f"Ошибка поиска: {e}")
-            return []
+        results = await asyncio.to_thread(search)
+        self.search_results[chat_id] = results
+        return results
 
     async def show_search_results(self, call, chat_id, results):
         """Показать результаты поиска"""
@@ -1656,10 +1666,10 @@ class FileManagerMod(loader.Module):
                 {"text": "🔙 Назад", "callback": self.back_to_folder, "args": (chat_id,)}
             ])
 
-            await call.edit(text, reply_markup=buttons)
+            await utils.answer(call, text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await utils.answer(call, self.strings["error"].format(error=escape(str(e))))
 
     async def open_search_folder(self, call, chat_id, folder_path):
         """Открыть папку из результатов поиска"""
@@ -1681,7 +1691,7 @@ class FileManagerMod(loader.Module):
             await self._show_file_manager(call, chat_id)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def deselect_all(self, call, chat_id):
         """Снять выделение со всех файлов"""
@@ -1708,13 +1718,10 @@ class FileManagerMod(loader.Module):
                 ],
                 [
                     {"text": "📦 Архивировать", "callback": self.batch_archive, "args": (chat_id,)},
-                    {"text": "🔐 Шифровать", "callback": self.batch_encrypt, "args": (chat_id,)},
-                    {"text": "🔒 Права", "callback": self.batch_permissions, "args": (chat_id,)}
                 ],
                 [
                     {"text": "📊 Свойства", "callback": self.batch_properties, "args": (chat_id,)},
                     {"text": "⭐ В избранное", "callback": self.batch_favorites, "args": (chat_id,)},
-                    {"text": "🔗 Ссылки", "callback": self.batch_links, "args": (chat_id,)}
                 ],
                 [
                     {"text": "🔙 Назад", "callback": self.back_to_folder, "args": (chat_id,)}
@@ -1724,56 +1731,24 @@ class FileManagerMod(loader.Module):
             await call.edit(text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def batch_copy(self, call, chat_id):
         """Копировать выбранные файлы"""
         self.clipboard[chat_id] = {"action": "copy", "paths": self.selection[chat_id].copy()}
         count = len(self.selection[chat_id])
         await call.answer(f"📋 Скопировано файлов: {count}")
+        await self._show_file_manager(call, chat_id)
 
     async def batch_cut(self, call, chat_id):
         """Вырезать выбранные файлы"""
         self.clipboard[chat_id] = {"action": "move", "paths": self.selection[chat_id].copy()}
         count = len(self.selection[chat_id])
         await call.answer(f"✂️ Вырезано файлов: {count}")
+        await self._show_file_manager(call, chat_id)
 
     async def batch_delete(self, call, chat_id):
-        """Удалить выбранные файлы"""
-        try:
-            deleted_count = 0
-            for file_path in self.selection[chat_id]:
-                try:
-                    file_name = os.path.basename(file_path)
-
-                    if self.config["enable_trash"]:
-                        trash_path = os.path.join(self.trash_path, f"{int(time.time())}_{file_name}")
-                        shutil.move(file_path, trash_path)
-
-                        if chat_id not in self.trash_bin:
-                            self.trash_bin[chat_id] = []
-                        self.trash_bin[chat_id].append({
-                            "original_path": file_path,
-                            "trash_path": trash_path,
-                            "deleted_time": time.time(),
-                            "name": file_name
-                        })
-                    else:
-                        if os.path.isdir(file_path):
-                            shutil.rmtree(file_path)
-                        else:
-                            os.remove(file_path)
-                    deleted_count += 1
-
-                except Exception as e:
-                    print(f"Ошибка удаления {file_path}: {e}")
-
-            self.selection[chat_id] = []
-            await call.answer(f"🗑️ Удалено файлов: {deleted_count}")
-            await self._show_file_manager(call, chat_id)
-
-        except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+        await self._confirm_delete(call, chat_id, tuple(self.selection[chat_id]))
 
     async def batch_archive(self, call, chat_id):
         """Архивировать выбранные файлы"""
@@ -1785,7 +1760,7 @@ class FileManagerMod(loader.Module):
             archive_name = f"archive_{int(time.time())}.zip"
             archive_path = os.path.join(self.current_dirs[chat_id], archive_name)
 
-            with zipfile.ZipFile(archive_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+            with zipfile.ZipFile(archive_path, 'x', zipfile.ZIP_DEFLATED) as zipf:
                 for file_path in self.selection[chat_id]:
                     if os.path.isfile(file_path):
                         arcname = os.path.relpath(file_path, self.current_dirs[chat_id])
@@ -1801,15 +1776,7 @@ class FileManagerMod(loader.Module):
             await self._show_file_manager(call, chat_id)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
-
-    async def batch_encrypt(self, call, chat_id):
-        """Зашифровать выбранные файлы"""
-        await call.answer("🔐 Функция шифрования готова к использованию")
-
-    async def batch_permissions(self, call, chat_id):
-        """Изменить права выбранных файлов"""
-        await call.answer("🔒 Функция изменения прав готова к использованию")
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def batch_properties(self, call, chat_id):
         """Свойства выбранных файлов"""
@@ -1851,7 +1818,7 @@ class FileManagerMod(loader.Module):
             await call.edit(text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def batch_favorites(self, call, chat_id):
         """Добавить выбранные файлы в избранное"""
@@ -1866,10 +1833,6 @@ class FileManagerMod(loader.Module):
 
         await self._save_favorites()
         await call.answer(f"⭐ Добавлено в избранное: {added_count}")
-
-    async def batch_links(self, call, chat_id):
-        """Создать ссылки на выбранные файлы"""
-        await call.answer("🔗 Функция создания ссылок готова к использованию")
 
     async def go_up(self, call, chat_id):
         """Подняться на уровень вверх"""
@@ -1981,7 +1944,7 @@ class FileManagerMod(loader.Module):
             await call.edit(text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def open_favorite_folder(self, call, chat_id, folder_path):
         """Открыть папку из избранного"""
@@ -2052,7 +2015,7 @@ class FileManagerMod(loader.Module):
             await call.edit(text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def open_recent_folder(self, call, chat_id, folder_path):
         """Открыть папку из недавних"""
@@ -2073,7 +2036,7 @@ class FileManagerMod(loader.Module):
 
             buttons = []
             for item in self.trash_bin[chat_id][:10]:
-                if os.path.exists(item["trash_path"]):
+                if os.path.lexists(item["trash_path"]):
                     deleted_time = datetime.fromtimestamp(item["deleted_time"]).strftime("%d.%m %H:%M")
                     button_text = f"🗑️ {item['name']} ({deleted_time})"
                     if len(button_text) > 35:
@@ -2096,7 +2059,7 @@ class FileManagerMod(loader.Module):
             await call.edit(text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def view_trash_item(self, call, chat_id, trash_path):
         """Просмотр элемента корзины"""
@@ -2117,46 +2080,49 @@ class FileManagerMod(loader.Module):
 
             original_path = trash_item["original_path"]
 
-            if os.path.exists(original_path):
+            if os.path.lexists(original_path):
                 await call.answer("❌ Файл уже существует в исходном месте")
                 return
 
             os.makedirs(os.path.dirname(original_path), exist_ok=True)
-            shutil.move(trash_path, original_path)
+            await asyncio.to_thread(shutil.move, trash_path, original_path)
 
             self.trash_bin[chat_id].remove(trash_item)
+            self._store_trash(chat_id)
 
             await call.answer(self.strings["trash_restored"].format(name=trash_item["name"]))
-            await self.show_trash(call, chat_id)
+            if self.trash_bin[chat_id]:
+                await self.show_trash(call, chat_id)
+            else:
+                await self.back_to_folder(call, chat_id)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def empty_trash(self, call, chat_id):
-        """Очистить корзину"""
-        try:
-            if chat_id not in self.trash_bin or not self.trash_bin[chat_id]:
-                await call.answer(self.strings["trash_empty"])
-                return
+        snapshot = tuple(item["trash_path"] for item in self.trash_bin.get(chat_id, []))
+        await call.edit(f"Безвозвратно удалить из корзины {len(snapshot)} элементов?", reply_markup=[[
+            {"text": "Очистить", "callback": self._empty_confirmed, "args": (chat_id, snapshot)},
+            {"text": "Отмена", "callback": self.back_to_folder, "args": (chat_id,)},
+        ]])
 
-            removed_count = 0
-            for item in self.trash_bin[chat_id]:
-                try:
-                    if os.path.exists(item["trash_path"]):
-                        if os.path.isdir(item["trash_path"]):
-                            shutil.rmtree(item["trash_path"])
-                        else:
-                            os.remove(item["trash_path"])
-                        removed_count += 1
-                except Exception as e:
-                    print(f"Ошибка удаления {item['trash_path']}: {e}")
-
-            self.trash_bin[chat_id] = []
-            await call.answer(self.strings["trash_emptied"])
-            await self.back_to_folder(call, chat_id)
-
-        except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+    async def _empty_confirmed(self, call, chat_id, snapshot):
+        pending = set(snapshot)
+        items = self.trash_bin.get(chat_id, [])
+        for item in items.copy():
+            path = item["trash_path"]
+            if path not in pending:
+                continue
+            try:
+                if os.path.lexists(path):
+                    await asyncio.to_thread(self._unlink, path)
+            except OSError:
+                continue
+            if item in items:
+                items.remove(item)
+        self._store_trash(chat_id)
+        await call.answer(f"Осталось в корзине: {len(items)}.")
+        await self.back_to_folder(call, chat_id)
 
     async def change_permissions(self, call, chat_id, file_path):
         """Изменить права доступа"""
@@ -2189,7 +2155,7 @@ class FileManagerMod(loader.Module):
             await call.edit(text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def set_permissions(self, call, chat_id, file_path, mode):
         """Установить права доступа"""
@@ -2199,11 +2165,7 @@ class FileManagerMod(loader.Module):
             await self.change_permissions(call, chat_id, file_path)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
-
-    async def encrypt_file(self, call, chat_id, file_path):
-        """Зашифровать файл"""
-        await call.answer(self.strings["encrypted"])
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def archive_file(self, call, chat_id, file_path):
         """Архивировать файл"""
@@ -2211,7 +2173,7 @@ class FileManagerMod(loader.Module):
             archive_name = f"{os.path.basename(file_path)}.zip"
             archive_path = os.path.join(os.path.dirname(file_path), archive_name)
 
-            with zipfile.ZipFile(archive_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+            with zipfile.ZipFile(archive_path, 'x', zipfile.ZIP_DEFLATED) as zipf:
                 if os.path.isfile(file_path):
                     zipf.write(file_path, os.path.basename(file_path))
                 elif os.path.isdir(file_path):
@@ -2224,7 +2186,7 @@ class FileManagerMod(loader.Module):
             await call.answer(self.strings["archive_created"].format(name=archive_name))
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def create_link(self, call, chat_id, file_path):
         """Создать символическую ссылку"""
@@ -2236,7 +2198,7 @@ class FileManagerMod(loader.Module):
             await call.answer(self.strings["link_created"])
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def show_properties(self, call, chat_id, file_path):
         """Показать свойства файла"""
@@ -2249,8 +2211,8 @@ class FileManagerMod(loader.Module):
             file_name = os.path.basename(file_path)
 
             text = f"📊 <b>Свойства файла</b>\n\n"
-            text += f"📄 Имя: {file_name}\n"
-            text += f"📁 Путь: {file_path}\n"
+            text += f"📄 Имя: {escape(file_name)}\n"
+            text += f"📁 Путь: {escape(file_path)}\n"
             text += f"📏 Размер: {self._format_size(file_stat.st_size)}\n"
             text += f"📅 Создан: {self._format_date(file_stat.st_ctime)}\n"
             text += f"📅 Изменен: {self._format_date(file_stat.st_mtime)}\n"
@@ -2265,17 +2227,17 @@ class FileManagerMod(loader.Module):
             text += f"📄 Тип: {file_type}\n"
 
             if os.path.isfile(file_path):
-                file_hash = self._get_file_hash(file_path)
+                file_hash = await asyncio.to_thread(self._get_file_hash, file_path)
                 text += f"🔐 MD5: {file_hash}\n"
 
             if os.path.islink(file_path):
                 target = os.readlink(file_path)
-                text += f"🔗 Ссылка на: {target}\n"
+                text += f"🔗 Ссылка на: {escape(target)}\n"
 
             buttons = [
                 [
-                    {"text": "📋 Копировать хеш", "callback": self.copy_hash, "args": (chat_id, file_path)},
-                    {"text": "📋 Копировать путь", "callback": self.copy_path, "args": (chat_id, file_path)}
+                    {"text": "📋 Показать хеш", "callback": self.copy_hash, "args": (chat_id, file_path)},
+                    {"text": "📋 Показать путь", "callback": self.copy_path, "args": (chat_id, file_path)}
                 ],
                 [
                     {"text": "🔙 Назад", "callback": self.back_to_file_actions, "args": (chat_id, file_path)}
@@ -2285,20 +2247,20 @@ class FileManagerMod(loader.Module):
             await call.edit(text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def copy_hash(self, call, chat_id, file_path):
         """Скопировать хеш файла"""
         try:
-            file_hash = self._get_file_hash(file_path)
-            await call.answer(f"📋 MD5 хеш скопирован: {file_hash}")
+            file_hash = await asyncio.to_thread(self._get_file_hash, file_path)
+            await call.answer(f"📋 MD5: {file_hash}")
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def copy_path(self, call, chat_id, file_path):
         """Скопировать путь к файлу"""
-        await call.answer(f"📋 Путь скопирован: {file_path}")
+        await call.answer(f"📋 Путь: {file_path}")
 
     async def settings_menu(self, call, chat_id):
         """Меню настроек"""
@@ -2340,7 +2302,7 @@ class FileManagerMod(loader.Module):
             await call.edit(text, reply_markup=buttons)
 
         except Exception as e:
-            await call.answer(self.strings["error"].format(error=str(e)))
+            await call.answer(self.strings["error"].format(error=escape(str(e))))
 
     async def toggle_hidden_setting(self, call, chat_id):
         """Переключить настройку скрытых файлов"""
@@ -2512,63 +2474,57 @@ class FileManagerMod(loader.Module):
         await self.back_to_folder(call, chat_id)
 
     async def watcher(self, message):
-        """Обработчик входящих сообщений"""
-        chat_id = message.chat_id
-
-        # Проверяем, активен ли файловый менеджер в этом чате
-        if chat_id not in self.current_dirs:
+        """Ввод действует две минуты и только для собственных сообщений в Избранном."""
+        chat_id = getattr(message, "chat_id", None)
+        pending = self.user_input.get(chat_id)
+        if not pending or chat_id != self.tg_id or getattr(message, "sender_id", None) != self.tg_id:
             return
-
-        # Проверяем, ожидается ли загрузка файла
+        if not message.out or getattr(message, "edit_date", None) or getattr(message, "via_bot_id", None):
+            return
+        if time.monotonic() - pending["timestamp"] > 120:
+            self.user_input.pop(chat_id, None)
+            return
         if message.file:
-            # Только если пользователь находится в режиме загрузки
-            if (chat_id in self.user_input and
-                self.user_input[chat_id].get("action") == "upload_file"):
+            if pending["action"] == "upload_file":
                 await self._handle_file_upload(message)
-            # Или если явно показано окно загрузки (это условие, возможно, не используется в текущем коде, но может быть полезно)
-            # elif self.operation_mode.get(chat_id) == "upload":
-            #     await self._handle_file_upload(message)
-        elif message.text:
-            # Реагируем только на сообщения от текущего пользователя (того, кто вызвал команду)
-            if message.sender_id == self._client.id:
-                await self._handle_text_input(message)
+        elif message.raw_text and message.raw_text.split(maxsplit=1) and (
+            not message.raw_text.startswith(self.get_prefix() or ".")
+            or pending["action"] in ("create_folder", "rename_file", "search_files")
+            and message.raw_text.split(maxsplit=1)[0] != (self.get_prefix() or ".") + "fm"
+        ):
+            await self._handle_text_input(message)
+
+    @staticmethod
+    def _child_path(parent, name):
+        if (not name.strip() or name in (".", "..") or "/" in name or "\\" in name
+                or any(ord(ch) < 32 for ch in name)):
+            raise ValueError("Укажите только имя без пути и управляющих символов")
+        return os.path.join(parent, name)
 
     async def _handle_file_upload(self, message):
-        """Обработать загрузку файла"""
         chat_id = message.chat_id
-
+        pending = self.user_input.pop(chat_id)
+        name = message.file.name or f"file_{time.time_ns()}"
+        limit = self.config["max_file_size"] * 1024**2
+        if (message.file.size or 0) > limit:
+            return await utils.answer(message, self.strings["file_too_large"])
         try:
-            file_name = None
-            if message.file.name:
-                file_name = message.file.name
-            elif hasattr(message.media, 'document') and message.media.document.attributes:
-                for attr in message.media.document.attributes:
-                    if isinstance(attr, DocumentAttributeFilename):
-                        file_name = attr.file_name
-                        break
-
-            if not file_name:
-                file_name = f"file_{int(time.time())}"
-
-            save_path = os.path.join(self.current_dirs[chat_id], file_name)
-
-            await message.download_media(file=save_path)
-
-            await utils.answer(
-                message,
-                self.strings["file_uploaded"].format(name=file_name)
-            )
-
-        except Exception as e:
-            await utils.answer(
-                message,
-                self.strings["error"].format(error=str(e))
-            )
-        finally:
-            # Сбрасываем флаг ожидания загрузки после обработки
-            if chat_id in self.user_input and self.user_input[chat_id].get("action") == "upload_file":
-                del self.user_input[chat_id]
-
+            parent = pending["parent_path"]
+            path = self._child_path(parent, name)
+            if os.path.lexists(path):
+                return await utils.answer(message, self.strings["file_exists"])
+            # Сначала скачиваем отдельно. Существующие файлы не перезаписываем.
+            with tempfile.TemporaryDirectory(dir=parent) as tmp:
+                partial = os.path.join(tmp, "upload")
+                await message.download_media(file=partial)
+                if os.path.getsize(partial) > limit:
+                    return await utils.answer(message, self.strings["file_too_large"])
+                os.link(partial, path)
+        except FileExistsError:
+            return await utils.answer(message, self.strings["file_exists"])
+        except Exception as exc:
+            return await utils.answer(message, self.strings["error"].format(error=escape(str(exc))))
+        await utils.answer(message, self.strings["file_uploaded"].format(name=escape(name)))
 
     async def _handle_text_input(self, message):
         """Обработать текстовый ввод"""
@@ -2582,55 +2538,55 @@ class FileManagerMod(loader.Module):
             action = user_data["action"]
 
             if action == "create_folder":
-                await self._handle_create_folder(message, chat_id, message.text)
+                await self._handle_create_folder(message, chat_id, message.raw_text)
             elif action == "rename_file":
-                await self._handle_rename_file(message, chat_id, message.text)
+                await self._handle_rename_file(message, chat_id, message.raw_text)
             elif action == "edit_file":
-                await self._handle_edit_file(message, chat_id, message.text)
+                await self._handle_edit_file(message, chat_id, message.raw_text)
             elif action == "search_files":
-                await self._handle_search_files(message, chat_id, message.text)
+                await self._handle_search_files(message, chat_id, message.raw_text)
             elif action == "enter_command":
-                await self._handle_enter_command(message, chat_id, message.text)
+                await self._handle_enter_command(message, chat_id, message.raw_text)
             elif action == "kill_process":
-                await self._handle_kill_process(message, chat_id, message.text)
+                await self._handle_kill_process(message, chat_id, message.raw_text)
 
         except Exception as e:
             await utils.answer(
                 message,
-                self.strings["error"].format(error=str(e))
+                self.strings["error"].format(error=escape(str(e)))
             )
 
     async def _handle_create_folder(self, message, chat_id, folder_name):
         """Обработать создание папки"""
         try:
             parent_path = self.user_input[chat_id]["parent_path"]
-            folder_path = os.path.join(parent_path, folder_name)
+            folder_path = self._child_path(parent_path, folder_name)
 
             if os.path.exists(folder_path):
                 await utils.answer(message, "❌ Папка уже существует")
                 return
 
-            os.makedirs(folder_path)
+            os.mkdir(folder_path)
             del self.user_input[chat_id]
 
             await utils.answer(
                 message,
-                self.strings["folder_created"].format(name=folder_name)
+                self.strings["folder_created"].format(name=escape(folder_name))
             )
 
         except Exception as e:
             await utils.answer(
                 message,
-                self.strings["error"].format(error=str(e))
+                self.strings["error"].format(error=escape(str(e)))
             )
 
     async def _handle_rename_file(self, message, chat_id, new_name):
         """Обработать переименование файла"""
         try:
             old_path = self.user_input[chat_id]["file_path"]
-            new_path = os.path.join(os.path.dirname(old_path), new_name)
+            new_path = self._child_path(os.path.dirname(old_path), new_name)
 
-            if os.path.exists(new_path):
+            if os.path.lexists(new_path):
                 await utils.answer(message, "❌ Файл с таким именем уже существует")
                 return
 
@@ -2640,24 +2596,30 @@ class FileManagerMod(loader.Module):
 
             await utils.answer(
                 message,
-                self.strings["file_renamed"].format(old=old_name, new=new_name)
+                self.strings["file_renamed"].format(old=escape(old_name), new=escape(new_name))
             )
 
         except Exception as e:
             await utils.answer(
                 message,
-                self.strings["error"].format(error=str(e))
+                self.strings["error"].format(error=escape(str(e)))
             )
 
     async def _handle_edit_file(self, message, chat_id, new_content):
         """Обработать редактирование файла"""
         try:
-            file_path = self.user_input[chat_id]["file_path"]
-
-            with open(file_path, 'w', encoding='utf-8') as f:
-                f.write(new_content)
-
-            del self.user_input[chat_id]
+            pending = self.user_input.pop(chat_id)
+            file_path = pending["file_path"]
+            if os.path.islink(file_path) or not os.path.isfile(file_path):
+                return await utils.answer(message, "⚠️ Файл недоступен или является ссылкой.")
+            with open(file_path, encoding="utf-8") as source:
+                if source.read(4001) != pending["original_content"]:
+                    return await utils.answer(message, "⚠️ Файл уже изменён. Откройте редактор заново.")
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(file_path)) as tmp:
+                draft = Path(tmp) / "edit"
+                draft.write_text(new_content, encoding="utf-8")
+                shutil.copymode(file_path, draft)
+                os.replace(draft, file_path)
 
             await utils.answer(
                 message,
@@ -2667,16 +2629,15 @@ class FileManagerMod(loader.Module):
         except Exception as e:
             await utils.answer(
                 message,
-                self.strings["error"].format(error=str(e))
+                self.strings["error"].format(error=escape(str(e)))
             )
 
     async def _handle_search_files(self, message, chat_id, query):
         """Обработать поиск файлов"""
         try:
+            self.user_input.pop(chat_id, None)
             await utils.answer(message, self.strings["search_in_progress"])
-
             results = await self._perform_search(chat_id, query)
-            del self.user_input[chat_id]
 
             if results:
                 await self.show_search_results(message, chat_id, results)
@@ -2686,7 +2647,7 @@ class FileManagerMod(loader.Module):
         except Exception as e:
             await utils.answer(
                 message,
-                self.strings["error"].format(error=str(e))
+                self.strings["error"].format(error=escape(str(e)))
             )
 
     async def _handle_enter_command(self, message, chat_id, command):
@@ -2755,7 +2716,7 @@ class FileManagerMod(loader.Module):
         except Exception as e:
             await utils.answer(
                 message,
-                self.strings["error"].format(error=str(e))
+                self.strings["error"].format(error=escape(str(e)))
             )
 
     async def _handle_cd_command_text(self, message, chat_id, command):
@@ -2788,13 +2749,15 @@ class FileManagerMod(loader.Module):
         except Exception as e:
             await utils.answer(
                 message,
-                self.strings["error"].format(error=str(e))
+                self.strings["error"].format(error=escape(str(e)))
             )
 
     async def _handle_kill_process(self, message, chat_id, pid_text):
         """Обработать убийство процесса"""
         try:
             pid = int(pid_text.strip())
+            if pid <= 1 or pid == os.getpid():
+                raise ValueError
 
             process = subprocess.Popen(
                 ["kill", str(pid)],
@@ -2817,5 +2780,5 @@ class FileManagerMod(loader.Module):
         except Exception as e:
             await utils.answer(
                 message,
-                self.strings["error"].format(error=str(e))
+                self.strings["error"].format(error=escape(str(e)))
             )

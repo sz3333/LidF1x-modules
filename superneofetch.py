@@ -1,5 +1,13 @@
 # meta developer: Zeris
-import traceback
+# requires: psutil
+
+import csv
+import io
+import logging
+import re
+import shlex
+import uuid
+from html import escape
 import subprocess
 import os
 import sys
@@ -172,14 +180,11 @@ class SuperNeofetchMod(loader.Module):
             )
         )
 
-        # soso
         self.monitoring_active = False
         self.monitoring_task = None
         self.system_history = []
-        self.alerts = []
+        self._active_alerts = set()
         self.themes = self._load_themes()
-        self.plugins = {}
-        self.benchmarks = {}
         self.reports = {}
 
     def _load_themes(self):
@@ -197,7 +202,6 @@ class SuperNeofetchMod(loader.Module):
         self._client = client
         self._db = db
 
-        # soso
         if self.config["monitoring"]:
             await self._start_monitoring()
 
@@ -209,9 +213,11 @@ class SuperNeofetchMod(loader.Module):
     @loader.command(ru_doc=" - Показать подробную информацию о системе")
     async def sysinfo(self, message: Message):
         """Показать подробную информацию о системе"""
-        info = await self._get_detailed_system_info()
+        info = await asyncio.to_thread(self._get_detailed_system_info)
+        await utils.answer(message, info, reply_markup=self._system_buttons())
 
-        buttons = [
+    def _system_buttons(self):
+        return [
             [
                 {"text": "🔄 Обновить", "callback": self.refresh_sysinfo, "args": ()},
                 {"text": "📊 Мониторинг", "callback": self.toggle_monitoring, "args": ()},
@@ -228,8 +234,6 @@ class SuperNeofetchMod(loader.Module):
                 {"text": "📊 Графики", "callback": self.show_charts, "args": ()}
             ]
         ]
-
-        await utils.answer(message, info, reply_markup=buttons)
 
     @loader.command(ru_doc=" - Запустить мониторинг системы")
     async def startmon(self, message: Message):
@@ -254,50 +258,36 @@ class SuperNeofetchMod(loader.Module):
         """Запустить бенчмарк системы"""
         await utils.answer(message, self.strings("benchmark_started"))
 
-        start_time = time.time()
-        benchmark_results = await self._run_benchmark()
-        end_time = time.time()
-
-        duration = end_time - start_time
-
-        result_text = f"🏃 <b>Результаты бенчмарка:</b>\n\n"
-        result_text += f"⏱️ <b>Время выполнения:</b> {duration:.2f}s\n"
-        result_text += f"🔥 <b>CPU Score:</b> {benchmark_results.get('cpu_score', 'N/A')}\n"
-        result_text += f"💾 <b>Memory Score:</b> {benchmark_results.get('memory_score', 'N/A')}\n"
-        result_text += f"💿 <b>Disk Score:</b> {benchmark_results.get('disk_score', 'N/A')}\n"
-        result_text += f"🌐 <b>Network Score:</b> {benchmark_results.get('network_score', 'N/A')}\n"
-        result_text += f"📊 <b>Overall Score:</b> {benchmark_results.get('overall_score', 'N/A')}\n"
-
-        await utils.answer(message, result_text)
+        await utils.answer(message, await asyncio.to_thread(self._run_benchmark))
 
     @loader.command(ru_doc=" - Показать информацию о GPU")
     async def gpuinfo(self, message: Message):
         """Показать информацию о GPU"""
-        gpu_info = await self._get_gpu_info()
+        gpu_info = await asyncio.to_thread(self._get_gpu_info)
         await utils.answer(message, gpu_info)
 
     @loader.command(ru_doc=" - Анализ дисков")
     async def diskinfo(self, message: Message):
         """Анализ дисков"""
-        disk_info = await self._get_disk_info()
+        disk_info = await asyncio.to_thread(self._get_disk_info)
         await utils.answer(message, disk_info)
 
     @loader.command(ru_doc=" - Информация о сети")
     async def netinfo(self, message: Message):
         """Информация о сети"""
-        net_info = await self._get_network_info()
+        net_info = await asyncio.to_thread(self._get_network_info, message.chat_id == self.tg_id)
         await utils.answer(message, net_info)
 
     @loader.command(ru_doc=" - Топ процессов")
     async def topproc(self, message: Message):
         """Топ процессов"""
-        proc_info = await self._get_top_processes()
+        proc_info = await asyncio.to_thread(self._get_top_processes)
         await utils.answer(message, proc_info)
 
     @loader.command(ru_doc=" - Температуры компонентов")
     async def temps(self, message: Message):
         """Температуры компонентов"""
-        temp_info = await self._get_temperatures()
+        temp_info = await asyncio.to_thread(self._get_temperatures)
         await utils.answer(message, temp_info)
 
     @loader.command(ru_doc=" - Оптимизация системы")
@@ -305,7 +295,7 @@ class SuperNeofetchMod(loader.Module):
         """Оптимизация системы"""
         await utils.answer(message, "⚡ <b>Запуск оптимизации...</b>")
 
-        optimization_results = await self._run_optimization()
+        optimization_results = await asyncio.to_thread(self._run_optimization)
 
         result_text = "⚡ <b>Результаты оптимизации:</b>\n\n"
         for key, value in optimization_results.items():
@@ -318,7 +308,7 @@ class SuperNeofetchMod(loader.Module):
         """Сканирование безопасности"""
         await utils.answer(message, "🔐 <b>Запуск сканирования безопасности...</b>")
 
-        security_results = await self._run_security_scan()
+        security_results = await asyncio.to_thread(self._run_security_scan)
 
         result_text = "🔐 <b>Результаты сканирования:</b>\n\n"
         for key, value in security_results.items():
@@ -329,32 +319,29 @@ class SuperNeofetchMod(loader.Module):
     @loader.command(ru_doc=" - Создать отчет о системе")
     async def report(self, message: Message):
         """Создать отчет о системе"""
-        report_data = await self._generate_system_report()
+        await self._show_report(message)
 
-        # Сохраняем отчет
-        report_id = f"report_{int(time.time())}"
-        self.reports[report_id] = report_data
-
+    async def _show_report(self, message):
+        report = await asyncio.to_thread(self._generate_system_report)
+        report_id = uuid.uuid4().hex
+        if len(self.reports) >= 20:
+            self.reports.pop(next(iter(self.reports)))
+        self.reports[report_id] = report
         buttons = [
-            [
-                {"text": "📤 Экспорт JSON", "callback": self.export_json, "args": (report_id,)},
-                {"text": "📤 Экспорт HTML", "callback": self.export_html, "args": (report_id,)},
-                {"text": "📤 Экспорт CSV", "callback": self.export_csv, "args": (report_id,)}
-            ],
-            [
-                {"text": "📊 Графики", "callback": self.show_report_charts, "args": (report_id,)},
-                {"text": "📧 Отправить", "callback": self.send_report, "args": (report_id,)},
-                {"text": "💾 Сохранить", "callback": self.save_report, "args": (report_id,)}
-            ]
+            [{"text": fmt.upper(), "callback": self._export, "args": (report_id, fmt)}
+             for fmt in ("json", "html", "csv")],
+            [{"text": "📊 Загрузка", "callback": self.show_report_charts, "args": (report_id,)},
+             {"text": "💾 Сохранить", "callback": self._export,
+              "args": (report_id, self.config["export_format"])}],
         ]
+        await utils.answer(
+            message, self.strings("report_generated") + "\nФайл будет отправлен в Избранное.",
+            reply_markup=buttons,
+        )
 
-        await utils.answer(message, self.strings("report_generated"), reply_markup=buttons)
-
-    # soso
     async def refresh_sysinfo(self, call):
-        """Обновить системную информацию"""
-        info = await self._get_detailed_system_info()
-        await call.edit(info)
+        info = await asyncio.to_thread(self._get_detailed_system_info)
+        await call.edit(info, reply_markup=self._system_buttons())
         await call.answer("🔄 Информация обновлена")
 
     async def toggle_monitoring(self, call):
@@ -381,157 +368,153 @@ class SuperNeofetchMod(loader.Module):
         except ValueError:
             await call.answer("❌ Ошибка смены темы")
 
+    @staticmethod
+    def _report_file(report, fmt):
+        """Сериализовать один и тот же снимок без временных файлов."""
+        data = json.dumps(report, ensure_ascii=False, indent=2)
+        if fmt == "html":
+            data = ('<!doctype html><html lang="ru"><meta charset="utf-8">'
+                    '<title>SuperNeofetch</title><h1>SuperNeofetch</h1>'
+                    f'<pre>{escape(data)}</pre></html>')
+        elif fmt in ("xml", "csv", "txt"):
+            def rows(mapping, parent=""):
+                for key, value in mapping.items():
+                    path = f"{parent}.{key}" if parent else key
+                    if isinstance(value, dict):
+                        yield from rows(value, path)
+                    else:
+                        yield path, str(value)
+
+            if fmt == "csv":
+                buf = io.StringIO(newline="")
+                writer = csv.writer(buf)
+                writer.writerow(("metric", "value"))
+                for key, value in rows(report):
+                    writer.writerow(["'" + x if x.lstrip().startswith(("=", "+", "-", "@")) else x
+                                     for x in (key, value)])
+                data = buf.getvalue()
+            elif fmt == "xml":
+                data = "<report>" + "".join(
+                    f'<metric name="{escape(k)}">{escape(v)}</metric>' for k, v in rows(report)
+                ) + "</report>"
+            else:
+                data = "\n".join(f"{k}: {v}" for k, v in rows(report))
+        elif fmt != "json":
+            raise ValueError("Unknown format")
+        file = io.BytesIO(data.encode("utf-8"))
+        file.name = f"superneofetch.{fmt}"
+        return file
+
+    async def _send_file(self, call, report, fmt):
+        if not report:
+            return await call.answer("Снимок устарел. Выполните .report ещё раз.", show_alert=True)
+        try:
+            with self._report_file(report, fmt) as file:
+                await self._client.send_file("me", file, force_document=True)
+        except Exception as exc:
+            return await call.answer(f"Ошибка экспорта ({type(exc).__name__})", show_alert=True)
+        await call.answer("💾 Файл в Избранном")
+
+    async def _export(self, call, report_id, fmt):
+        await self._send_file(call, self.reports.get(report_id), fmt)
+
     async def export_info(self, call):
-        """Экспорт информации"""
-        await call.answer(self.strings("export_complete"))
+        report = await asyncio.to_thread(self._generate_system_report)
+        await self._send_file(call, report, self.config["export_format"])
 
     async def run_benchmark(self, call):
-        """Запустить бенчмарк"""
-        await call.answer("🏃 Запуск бенчмарка...")
-        benchmark_results = await self._run_benchmark()
-        await call.answer(f"✅ Бенчмарк завершен: {benchmark_results.get('overall_score', 'N/A')}")
+        await call.answer("🏃 Запуск бенчмарка…")
+        await call.edit(await asyncio.to_thread(self._run_benchmark), reply_markup=self._system_buttons())
 
     async def generate_report(self, call):
-        """Сгенерировать отчет"""
-        await call.answer(self.strings("report_generated"))
+        await self._show_report(call)
 
     async def show_settings(self, call):
         """Показать настройки"""
         settings_text = "⚙️ <b>Настройки:</b>\n\n"
         settings_text += f"🎨 Тема: {self.config['theme']}\n"
         settings_text += f"🔄 Авто-обновление: {'✅' if self.config['auto_update'] else '❌'}\n"
-        settings_text += f"📊 Мониторинг: {'✅' if self.config['monitoring'] else '❌'}\n"
+        settings_text += f"📊 Мониторинг: {'✅' if self.monitoring_active else '❌'}\n"
         settings_text += f"🔔 Уведомления: {'✅' if self.config['notifications'] else '❌'}\n"
         settings_text += f"🌡️ Температуры: {'✅' if self.config['show_temps'] else '❌'}\n"
         settings_text += f"🌐 Сеть: {'✅' if self.config['show_network'] else '❌'}\n"
         settings_text += f"⚙️ Процессы: {'✅' if self.config['show_processes'] else '❌'}\n"
         settings_text += f"🔄 Обновление: {self.config['refresh_rate']}s\n"
 
-        await call.answer(settings_text, show_alert=True)
+        await call.answer(re.sub(r"</?b>", "", settings_text)[:190], show_alert=True)
 
     async def show_tools(self, call):
-        """Показать инструменты"""
-        tools_text = "🔧 <b>Доступные инструменты:</b>\n\n"
-        tools_text += "• 📊 Мониторинг системы\n"
-        tools_text += "• 🏃 Бенчмарк производительности\n"
-        tools_text += "• 🔐 Сканирование безопасности\n"
-        tools_text += "• ⚡ Оптимизация системы\n"
-        tools_text += "• 📄 Генерация отчетов\n"
-        tools_text += "• 🎮 Информация о GPU\n"
-        tools_text += "• 💿 Анализ дисков\n"
-        tools_text += "• 🌐 Сетевая информация\n"
-        tools_text += "• 🌡️ Мониторинг температур\n"
-        tools_text += "• ⚙️ Анализ процессов\n"
+        await call.answer(
+            "Команды\n.sysinfo · .benchmark · .report\n.gpuinfo · .diskinfo · .netinfo"
+            "\n.topproc · .temps · .startmon · .stopmon", show_alert=True,
+        )
 
-        await call.answer(tools_text, show_alert=True)
+    @staticmethod
+    def _chart(values):
+        lines = []
+        for label, percent in values:
+            size = max(0, min(10, round(percent / 10)))
+            lines.append(f"{label} {'█' * size}{'░' * (10 - size)} {percent:.1f}%")
+        return "\n".join(lines)
 
     async def show_charts(self, call):
-        """Показать графики"""
-        await call.answer("📊 Графики отображены")
+        if self.system_history and self.monitoring_active:
+            last = self.system_history[-1]
+            values = [("CPU", last["cpu_percent"]), ("RAM", last["memory_percent"]),
+                      ("Диск", last["disk_usage"])]
+            return await call.answer(self._chart(values), show_alert=True)
+        report = await asyncio.to_thread(self._generate_system_report)
+        await self._show_chart(call, report)
 
-    async def export_json(self, call, report_id):
-        """Экспорт в JSON"""
-        await call.answer("📤 Экспорт в JSON завершен")
-
-    async def export_html(self, call, report_id):
-        """Экспорт в HTML"""
-        await call.answer("📤 Экспорт в HTML завершен")
-
-    async def export_csv(self, call, report_id):
-        """Экспорт в CSV"""
-        await call.answer("📤 Экспорт в CSV завершен")
+    async def _show_chart(self, call, report):
+        if not report:
+            return await call.answer("Снимок устарел.", show_alert=True)
+        values = [("CPU", report["cpu"]["usage"]), ("RAM", report["memory"]["percent"])]
+        for device, usage in list(report["disk"].items())[:3]:
+            values.append((device[:12], usage["percent"]))
+        await call.answer(self._chart(values), show_alert=True)
 
     async def show_report_charts(self, call, report_id):
-        """Показать графики отчета"""
-        await call.answer("📊 Графики отчета отображены")
+        await self._show_chart(call, self.reports.get(report_id))
 
-    async def send_report(self, call, report_id):
-        """Отправить отчет"""
-        await call.answer("📧 Отчет отправлен")
+    def _neofetch_text(self):
+        command = ["neofetch", *shlex.split(self.config["args"] or "")]
+        if self.config["custom_ascii"]:
+            command.extend(["--ascii", self.config["custom_ascii"]])
+        process = subprocess.run(command, capture_output=True, text=True, errors="replace",
+                                 timeout=15, check=True)
+        result = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", process.stdout)
+        if self.config["show_temps"]:
+            result += self._get_temperature_info()
+        if self.config["show_network"]:
+            result += self._get_network_summary()
+        if self.config["show_processes"]:
+            result += self._get_process_summary()
+        return result
 
-    async def save_report(self, call, report_id):
-        """Сохранить отчет"""
-        await call.answer("💾 Отчет сохранен")
-
-    # Внутренние методы
     async def _run_neofetch(self, message):
-        """Запустить neofetch"""
         try:
-            # soso
-            subprocess.run(["which", "neofetch"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-            # Формируем команду
-            command = ["neofetch"]
-            if self.config["args"]:
-                command.extend(self.config["args"].split())
-
-            # Добавляем кастомные параметры
-            if self.config["custom_ascii"]:
-                command.extend(["--ascii", self.config["custom_ascii"]])
-
-            # Запускаем neofetch
-            neofetch_process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-            # Убираем ANSI коды
-            sed_process = subprocess.Popen(
-                ["sed", "s/\x1B\[[0-9;?]*[a-zA-Z]//g"], 
-                stdin=neofetch_process.stdout, 
-                stdout=subprocess.PIPE, 
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            neofetch_process.stdout.close()
-
-            result, error = sed_process.communicate()
-
-            if sed_process.returncode != 0:
-                await utils.answer(message, self.strings("err").format(error=error))
-                return
-
-            # Добавляем дополнительную информацию если настроено
-            if self.config["show_temps"]:
-                result += await self._get_temperature_info()
-
-            if self.config["show_network"]:
-                result += await self._get_network_summary()
-
-            if self.config["show_processes"]:
-                result += await self._get_process_summary()
-
-            formatted_result = f'<pre><code class="language-stdout">{utils.escape_html(result)}</code></pre>'
-
-            # Кнопки для дополнительных действий
-            buttons = [
-                [
-                    {"text": "🔄 Обновить", "callback": self.refresh_neofetch, "args": ()},
-                    {"text": "📊 Подробнее", "callback": self.show_detailed_info, "args": ()},
-                    {"text": "💾 Сохранить", "callback": self.save_neofetch, "args": ()}
-                ]
-            ]
-
-            await utils.answer(message, formatted_result, reply_markup=buttons)
-
-        except subprocess.CalledProcessError:
-            await utils.answer(message, self.strings("no_neofetch"))
-        except Exception as e:
-            await utils.answer(message, self.strings("err").format(error=str(e)))
+            result = await asyncio.to_thread(self._neofetch_text)
+        except FileNotFoundError:
+            return await utils.answer(message, self.strings("no_neofetch"))
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            return await utils.answer(message, self.strings("err").format(error=type(exc).__name__))
+        buttons = [[
+            {"text": "🔄 Обновить", "callback": self.refresh_neofetch},
+            {"text": "📊 Подробнее", "callback": self.refresh_sysinfo},
+            {"text": "💾 Сохранить", "callback": self.save_neofetch, "args": (result,)},
+        ]]
+        view = result if len(result) <= 3800 else result[:3750] + "\n… Полный текст по кнопке «Сохранить»"
+        await utils.answer(message, f"<pre>{escape(view)}</pre>", reply_markup=buttons)
 
     async def refresh_neofetch(self, call):
-        """Обновить neofetch"""
-        await call.answer("🔄 Обновление...")
-        # Здесь можно добавить логику обновления
-        await call.answer("✅ Обновлено")
+        await call.answer("🔄 Обновляю…")
+        await self._run_neofetch(call)
 
-    async def show_detailed_info(self, call):
-        """Показать подробную информацию"""
-        detailed_info = await self._get_detailed_system_info()
-        await call.edit(detailed_info)
+    async def save_neofetch(self, call, result):
+        await self._send_file(call, {"neofetch": result}, "txt")
 
-    async def save_neofetch(self, call):
-        """Сохранить результат neofetch"""
-        await call.answer("💾 Результат сохранен")
-
-    async def _get_detailed_system_info(self):
+    def _get_detailed_system_info(self):
         """Получить подробную информацию о системе"""
         info = "🖥️ <b>Подробная информация о системе</b>\n\n"
 
@@ -544,7 +527,7 @@ class SuperNeofetchMod(loader.Module):
         # CPU информация
         info += f"\n🔥 <b>CPU:</b>\n"
         info += f"• Ядра: {psutil.cpu_count()}\n"
-        info += f"• Загрузка: {psutil.cpu_percent(interval=1)}%\n"
+        info += f"• Загрузка: {psutil.cpu_percent(interval=0.25)}%\n"
 
         # Память
         memory = psutil.virtual_memory()
@@ -559,16 +542,17 @@ class SuperNeofetchMod(loader.Module):
         for partition in psutil.disk_partitions():
             try:
                 partition_usage = psutil.disk_usage(partition.mountpoint)
-                info += f"• {partition.device}: {partition_usage.used // (1024**3)} GB / {partition_usage.total // (1024**3)} GB\n"
-            except PermissionError:
+                info += f"• {escape(partition.device)}: {partition_usage.used // (1024**3)} GB / {partition_usage.total // (1024**3)} GB\n"
+            except OSError:
                 continue
 
         # Сеть
         if self.config["show_network"]:
             net_info = psutil.net_io_counters()
             info += f"\n🌐 <b>Сеть:</b>\n"
-            info += f"• Отправлено: {net_info.bytes_sent // (1024**2)} MB\n"
-            info += f"• Получено: {net_info.bytes_recv // (1024**2)} MB\n"
+            if net_info is not None:
+                info += f"• Отправлено: {net_info.bytes_sent // (1024**2)} MB\n"
+                info += f"• Получено: {net_info.bytes_recv // (1024**2)} MB\n"
 
         # Uptime
         boot_time = psutil.boot_time()
@@ -579,7 +563,7 @@ class SuperNeofetchMod(loader.Module):
 
         return info
 
-    async def _get_gpu_info(self):
+    def _get_gpu_info(self):
         """Получить информацию о GPU"""
         info = "🎮 <b>Информация о GPU</b>\n\n"
 
@@ -588,7 +572,7 @@ class SuperNeofetchMod(loader.Module):
             result = subprocess.run(
                 ["nvidia-smi", "--query-gpu=name,memory.total,memory.used,temperature.gpu", "--format=csv,noheader,nounits"],
                 capture_output=True,
-                text=True
+                text=True, timeout=5, errors="replace"
             )
 
             if result.returncode == 0:
@@ -596,29 +580,29 @@ class SuperNeofetchMod(loader.Module):
                     if line:
                         parts = line.split(', ')
                         if len(parts) >= 4:
-                            name, total_mem, used_mem, temp = parts
+                            name, total_mem, used_mem, temp = map(escape, parts[:4])
                             info += f"🎮 <b>GPU:</b> {name}\n"
                             info += f"💾 <b>Память:</b> {used_mem} MB / {total_mem} MB\n"
                             info += f"🌡️ <b>Температура:</b> {temp}°C\n\n"
             else:
                 info += "❌ NVIDIA GPU не найден\n"
 
-        except FileNotFoundError:
-            info += "❌ nvidia-smi не найден\n"
+        except (OSError, subprocess.TimeoutExpired):
+            info += "❌ nvidia-smi недоступен\n"
 
         # Пытаемся получить информацию через lspci
         try:
-            result = subprocess.run(["lspci", "-v"], capture_output=True, text=True)
+            result = subprocess.run(["lspci", "-v"], capture_output=True, text=True, timeout=5, errors="replace")
             if result.returncode == 0:
                 for line in result.stdout.split('\n'):
                     if 'VGA' in line or 'Display' in line:
-                        info += f"🎮 <b>Видеоадаптер:</b> {line.split(': ', 1)[1] if ': ' in line else line}\n"
-        except:
+                        info += f"🎮 <b>Видеоадаптер:</b> {escape(line.split(': ', 1)[-1])}\n"
+        except Exception:
             pass
 
         return info
 
-    async def _get_disk_info(self):
+    def _get_disk_info(self):
         """Получить информацию о дисках"""
         info = "💿 <b>Анализ дисков</b>\n\n"
 
@@ -629,16 +613,16 @@ class SuperNeofetchMod(loader.Module):
                 used_gb = partition_usage.used // (1024**3)
                 total_gb = partition_usage.total // (1024**3)
                 free_gb = partition_usage.free // (1024**3)
-                percent = (partition_usage.used / partition_usage.total) * 100
+                percent = partition_usage.percent
 
-                info += f"💿 <b>{partition.device}</b>\n"
+                info += f"💿 <b>{escape(partition.device)}</b>\n"
                 info += f"• Файловая система: {partition.fstype}\n"
                 info += f"• Размер: {total_gb} GB\n"
                 info += f"• Используется: {used_gb} GB ({percent:.1f}%)\n"
                 info += f"• Свободно: {free_gb} GB\n"
-                info += f"• Точка монтирования: {partition.mountpoint}\n\n"
+                info += f"• Точка монтирования: {escape(partition.mountpoint)}\n\n"
 
-            except PermissionError:
+            except OSError:
                 continue
 
         # I/O статистика
@@ -652,14 +636,16 @@ class SuperNeofetchMod(loader.Module):
 
         return info
 
-    async def _get_network_info(self):
+    def _get_network_info(self, show_addresses=False):
         """Получить информацию о сети"""
         info = "🌐 <b>Сетевая информация</b>\n\n"
 
         # Сетевые интерфейсы
         interfaces = psutil.net_if_addrs()
         for interface_name, interface_addresses in interfaces.items():
-            info += f"🔌 <b>{interface_name}:</b>\n"
+            info += f"🔌 <b>{escape(interface_name)}</b>\n"
+            if not show_addresses:
+                continue
             for address in interface_addresses:
                 if address.family == 2:  # IPv4
                     info += f"• IPv4: {address.address}\n"
@@ -680,29 +666,31 @@ class SuperNeofetchMod(loader.Module):
 
         return info
 
-    async def _get_top_processes(self):
+    def _get_top_processes(self):
         """Получить топ процессов"""
         info = "⚙️ <b>Топ процессов по использованию CPU</b>\n\n"
 
         processes = []
+        # Первый вызов cpu_percent у нового процесса возвращает 0.
+        list(psutil.process_iter(["cpu_percent"]))
+        time.sleep(0.2)
         for proc in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent']):
             try:
                 processes.append(proc.info)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
 
-        # soso
         processes.sort(key=lambda x: x['cpu_percent'] or 0, reverse=True)
 
         for i, proc in enumerate(processes[:10]):  # Топ 10
-            info += f"{i+1}. <b>{proc['name']}</b>\n"
+            info += f"{i+1}. <b>{escape(proc['name'] or '—')}</b>\n"
             info += f"   PID: {proc['pid']}\n"
-            info += f"   CPU: {proc['cpu_percent']:.1f}%\n"
-            info += f"   Memory: {proc['memory_percent']:.1f}%\n\n"
+            info += f"   CPU: {proc['cpu_percent'] or 0:.1f}%\n"
+            info += f"   Memory: {proc['memory_percent'] or 0:.1f}%\n\n"
 
         return info
 
-    async def _get_temperatures(self):
+    def _get_temperatures(self):
         """Получить температуры"""
         info = "🌡️ <b>Температуры компонентов</b>\n\n"
 
@@ -710,20 +698,20 @@ class SuperNeofetchMod(loader.Module):
             temps = psutil.sensors_temperatures()
             if temps:
                 for name, entries in temps.items():
-                    info += f"🌡️ <b>{name}:</b>\n"
+                    info += f"🌡️ <b>{escape(name)}:</b>\n"
                     for entry in entries:
-                        info += f"• {entry.label or name}: {entry.current:.1f}°C\n"
+                        info += f"• {escape(entry.label or name)}: {entry.current:.1f}°C\n"
                         if entry.high:
                             info += f"  (макс: {entry.high:.1f}°C)\n"
                     info += "\n"
             else:
                 info += "❌ Датчики температуры не найдены\n"
-        except:
+        except Exception:
             info += "❌ Ошибка получения температур\n"
 
         return info
 
-    async def _get_temperature_info(self):
+    def _get_temperature_info(self):
         """Получить краткую информацию о температуре"""
         temp_info = "\n🌡️ Температуры:\n"
 
@@ -735,12 +723,12 @@ class SuperNeofetchMod(loader.Module):
                         temp_info += f"• {entry.label or name}: {entry.current:.1f}°C\n"
             else:
                 temp_info += "• Датчики не найдены\n"
-        except:
+        except Exception:
             temp_info += "• Ошибка получения данных\n"
 
         return temp_info
 
-    async def _get_network_summary(self):
+    def _get_network_summary(self):
         """Получить краткую сетевую информацию"""
         net_info = "\n🌐 Сеть:\n"
 
@@ -749,12 +737,12 @@ class SuperNeofetchMod(loader.Module):
             if net_io:
                 net_info += f"• Отправлено: {net_io.bytes_sent // (1024**2)} MB\n"
                 net_info += f"• Получено: {net_io.bytes_recv // (1024**2)} MB\n"
-        except:
+        except Exception:
             net_info += "• Ошибка получения данных\n"
 
         return net_info
 
-    async def _get_process_summary(self):
+    def _get_process_summary(self):
         """Получить краткую информацию о процессах"""
         proc_info = "\n⚙️ Процессы:\n"
 
@@ -764,97 +752,86 @@ class SuperNeofetchMod(loader.Module):
 
             for i, proc in enumerate(processes[:3]):  # Топ 3
                 proc_info += f"• {proc.info['name']}: {proc.info['cpu_percent']:.1f}%\n"
-        except:
+        except Exception:
             proc_info += "• Ошибка получения данных\n"
 
         return proc_info
 
-    async def _run_benchmark(self):
-        """Запустить бенчмарк"""
-        results = {}
+    @staticmethod
+    def _run_benchmark():
+        """Короткие локальные замеры с явными единицами."""
+        start = time.perf_counter()
+        sum(i * i for i in range(500_000))
+        cpu_ms = 1000 * (time.perf_counter() - start)
+        source = bytearray(4 * 1024**2)
+        target = bytearray(len(source))
+        start = time.perf_counter()
+        for _ in range(16):
+            target[:] = source
+        rate = 64 / max(time.perf_counter() - start, 1e-9)
+        return (
+            "🏃 <b>Локальный бенчмарк</b>\n"
+            f"CPU · сумма 500 000 квадратов: <code>{cpu_ms:.2f} мс</code>\n"
+            f"RAM · копирование 64 МиБ: <code>{rate:.1f} МиБ/с</code>"
+        )
 
-        # CPU бенчмарк
-        start_time = time.time()
-        # Простой CPU тест
-        sum(i * i for i in range(100000))
-        cpu_time = time.time() - start_time
-        results['cpu_score'] = int(10000 / cpu_time)
-
-        # Memory бенчмарк
-        memory = psutil.virtual_memory()
-        results['memory_score'] = int((memory.total // (1024**3)) * 100 / memory.percent)
-
-        # Disk бенчмарк
-        disk_usage = psutil.disk_usage('/')
-        results['disk_score'] = int((disk_usage.free // (1024**3)) * 10)
-
-        # Network бенчмарк
-        net_io = psutil.net_io_counters()
-        results['network_score'] = int((net_io.bytes_sent + net_io.bytes_recv) // (1024**2))
-
-        # Общий счет
-        scores = [results['cpu_score'], results['memory_score'], results['disk_score'], results['network_score']]
-        results['overall_score'] = int(sum(scores) / len(scores))
-
-        return results
-
-    async def _run_optimization(self):
+    def _run_optimization(self):
         """Запустить оптимизацию"""
         results = {}
 
         # Очистка кэша
         try:
-            subprocess.run(['sync'], check=True)
-            results['Cache cleared'] = '✅'
-        except:
-            results['Cache cleared'] = '❌'
+            subprocess.run(['sync'], check=True, timeout=10)
+            results['Синхронизация записи на диск'] = '✅'
+        except Exception:
+            results['Синхронизация записи на диск'] = '❌'
 
         # Очистка временных файлов
         try:
             temp_files = len(os.listdir('/tmp'))
             results[f'Temp files found'] = str(temp_files)
-        except:
+        except Exception:
             results['Temp files'] = '❌'
 
         # Проверка swap
         try:
             swap = psutil.swap_memory()
             results['Swap usage'] = f'{swap.percent}%'
-        except:
+        except Exception:
             results['Swap usage'] = '❌'
 
         return results
 
-    async def _run_security_scan(self):
+    def _run_security_scan(self):
         """Запустить сканирование безопасности"""
         results = {}
 
-        # soso
         try:
             connections = psutil.net_connections()
             listening_ports = [conn.laddr.port for conn in connections if conn.status == 'LISTEN']
             results['Open ports'] = str(len(listening_ports))
-        except:
+        except Exception:
             results['Open ports'] = '❌'
 
         # Проверка процессов
         try:
             processes = len(list(psutil.process_iter()))
             results['Running processes'] = str(processes)
-        except:
+        except Exception:
             results['Running processes'] = '❌'
 
         # Проверка файловой системы
         try:
             disk_usage = psutil.disk_usage('/')
             results['Disk usage'] = f'{(disk_usage.used / disk_usage.total) * 100:.1f}%'
-        except:
+        except Exception:
             results['Disk usage'] = '❌'
 
         return results
 
-    async def _generate_system_report(self):
+    def _generate_system_report(self):
         """Сгенерировать отчет о системе"""
+        network = psutil.net_io_counters() if self.config['show_network'] else None
         report = {
             'timestamp': datetime.now().isoformat(),
             'system': {
@@ -864,11 +841,11 @@ class SuperNeofetchMod(loader.Module):
             },
             'cpu': {
                 'cores': psutil.cpu_count(),
-                'usage': psutil.cpu_percent(interval=1)
+                'usage': psutil.cpu_percent(interval=0.25)
             },
             'memory': dict(psutil.virtual_memory()._asdict()),
             'disk': {},
-            'network': dict(psutil.net_io_counters()._asdict()),
+            'network': dict(network._asdict()) if network else {},
             'processes': len(list(psutil.process_iter()))
         }
 
@@ -880,11 +857,13 @@ class SuperNeofetchMod(loader.Module):
                     'total': usage.total,
                     'used': usage.used,
                     'free': usage.free,
-                    'percent': (usage.used / usage.total) * 100
+                    'percent': usage.percent
                 }
-            except:
+            except Exception:
                 pass
 
+        if not report["disk"]:
+            report["disk"]["/"] = dict(psutil.disk_usage("/")._asdict())
         return report
 
     async def _start_monitoring(self):
@@ -908,19 +887,28 @@ class SuperNeofetchMod(loader.Module):
             except asyncio.CancelledError:
                 pass
 
+        self.monitoring_task = None
+        self._active_alerts.clear()
+
+    async def on_unload(self):
+        await self._stop_monitoring()
+        self.reports.clear()
+
+    @staticmethod
+    def _sample():
+        return {
+            "timestamp": time.time(),
+            "cpu_percent": psutil.cpu_percent(interval=0.2),
+            "memory_percent": psutil.virtual_memory().percent,
+            "disk_usage": psutil.disk_usage("/").percent,
+        }
+
     async def _monitoring_loop(self):
         """Цикл мониторинга"""
         while self.monitoring_active:
             try:
                 # Собираем данные о системе
-                system_data = {
-                    'timestamp': time.time(),
-                    'cpu_percent': psutil.cpu_percent(),
-                    'memory_percent': psutil.virtual_memory().percent,
-                    'disk_usage': psutil.disk_usage('/').percent,
-                    'network_sent': psutil.net_io_counters().bytes_sent,
-                    'network_recv': psutil.net_io_counters().bytes_recv
-                }
+                system_data = await asyncio.to_thread(self._sample)
 
                 # Добавляем в историю
                 self.system_history.append(system_data)
@@ -937,33 +925,20 @@ class SuperNeofetchMod(loader.Module):
 
             except asyncio.CancelledError:
                 break
-            except Exception as e:
-                print(f"Ошибка в мониторинге: {e}")
+            except Exception:
+                logging.getLogger(__name__).exception("Ошибка мониторинга")
                 await asyncio.sleep(self.config["refresh_rate"])
 
     async def _check_alerts(self, system_data):
         """Проверить алерты"""
-        # Проверка загрузки CPU
-        if system_data['cpu_percent'] > 90:
-            await self._send_alert("🔥 Высокая загрузка CPU", f"CPU: {system_data['cpu_percent']:.1f}%")
-
-        # Проверка памяти
-        if system_data['memory_percent'] > 90:
-            await self._send_alert("💾 Высокое использование памяти", f"Memory: {system_data['memory_percent']:.1f}%")
-
-        # Проверка диска
-        if system_data['disk_usage'] > 95:
-            await self._send_alert("💿 Диск почти заполнен", f"Disk: {system_data['disk_usage']:.1f}%")
-
-    async def _send_alert(self, title, message):
-        """Отправить алерт"""
-        if self.config["notifications"]:
-            alert = {
-                'timestamp': time.time(),
-                'title': title,
-                'message': message
-            }
-            self.alerts.append(alert)
-
-            # Здесь можно добавить отправку уведомлений
-            print(f"ALERT: {title} - {message}")
+        for key, title, limit in (
+            ("cpu_percent", "CPU", 90),
+            ("memory_percent", "RAM", 90),
+            ("disk_usage", "Диск", 95),
+        ):
+            percent = system_data[key]
+            if percent <= limit - 5:
+                self._active_alerts.discard(key)
+            elif percent > limit and key not in self._active_alerts and self.config["notifications"]:
+                await self._client.send_message("me", f"⚠️ SuperNeofetch · {title}: {percent:.1f}%")
+                self._active_alerts.add(key)

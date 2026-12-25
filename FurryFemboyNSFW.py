@@ -1,4 +1,4 @@
-__version__ = (0, 0, 4)
+__version__ = (0, 1, 0)
 
 # This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 # If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
@@ -30,11 +30,11 @@ class YiffScrollerMod(loader.Module):
     }
 
     def __init__(self):
-        self.running = False
+        self._task = None
         self.config = loader.ModuleConfig(
             loader.ConfigValue(
                 "channels",
-                ["FurryFemboysPlace,gexfor20, FemboysSpanish,BadFurryFemboy, paws_qq,furry_yaoi_arts"],
+                [],
                 "Список каналов для загрузки",
                 validator=loader.validators.Series()
             ),
@@ -55,6 +55,10 @@ class YiffScrollerMod(loader.Module):
     @loader.command(ru_doc="Открыть скроллер пикч🐾")
     async def furrcmd(self, message: Message):
         """Open furry scroller"""
+        if message.chat_id != self.tg_id:
+            return await utils.answer(message, "🔒 Только в Избранном.")
+        if not self.config["channels"]:
+            return await utils.answer(message, "Медиатека пуста.")
         await message.delete()
         await self.inline.gallery(
             message=message,
@@ -64,6 +68,8 @@ class YiffScrollerMod(loader.Module):
 
     async def furrsetcmd(self, message: Message):
         """Добавляет новый канал в список: .furrset @channel"""
+        if message.chat_id != self.tg_id:
+            return await utils.answer(message, "🔒 Только в Избранном.")
         args = utils.get_args_raw(message)
         if not args:
             await utils.answer(message, "Использование: .furrset @channel_name")
@@ -77,12 +83,14 @@ class YiffScrollerMod(loader.Module):
             if ch not in channels:
                 channels.append(ch)
                 self.config["channels"] = channels
-            await utils.answer(message, self.strings("channel_set").format(ch))
+            await utils.answer(message, self.strings("channel_set").format(utils.escape_html(ch)))
         except Exception:
-            await utils.answer(message, f"❌ Канал {ch} недоступен")
+            await utils.answer(message, "❌ Канал недоступен")
 
     async def e6cmd(self, message):
         """.e6 тег;тег;тег количество"""
+        if message.chat_id != self.tg_id:
+            return await utils.answer(message, "🔒 Только в Избранном.")
         args = utils.get_args_raw(message).split()
         if len(args) < 2:
             await utils.answer(message, "❌ Используй: `.e6 femboy;catboy 5`")
@@ -93,25 +101,40 @@ class YiffScrollerMod(loader.Module):
         except ValueError:
             await utils.answer(message, "❌ Количество должно быть числом")
             return
-        self.running = True
-        await utils.answer(message, f"🧦 Отправляю {count} артов с тегами: {', '.join(tags)}")
-        asyncio.create_task(self._send_e6(message, tags, count))
+        if not 1 <= count <= 10:
+            return await utils.answer(message, "Количество должно быть от 1 до 10.")
+        if self._task and not self._task.done():
+            return await utils.answer(message, "Уже запущено.")
+        self._task = asyncio.create_task(self._send_e6(message, tags, count))
+        await utils.answer(message, "Запрос запущен.")
 
     async def _send_e6(self, message, tags, count):
+        try:
+            await self._send_batch(message, tags, count)
+        except Exception:
+            await utils.answer(message, "⚠️ Отправка прервана.")
+        finally:
+            if self._task is asyncio.current_task():
+                self._task = None
+
+    async def _send_batch(self, message, tags, count):
         headers = {"User-Agent": "HikkaBot/1.0 by Lidik"}
         sent = 0
         tag_query = "+".join(tags)
-        async with aiohttp.ClientSession() as session:
-            while self.running and sent < count:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            for _ in range(count):
                 url = f"https://e621.net/posts.json?tags={tag_query}+order:random&limit=1"
                 try:
                     async with session.get(url, headers=headers) as resp:
                         if resp.status != 200:
-                            await asyncio.sleep(10)
-                            continue
+                            break
                         data = await resp.json()
                         posts = data.get("posts", [])
-                        for post in posts:
+                        if not posts:
+                            break
+                        for post in posts[:1]:
+                            if post.get("rating") != "s":
+                                continue
                             file_url = post.get("file", {}).get("url")
                             if not file_url:
                                 continue
@@ -119,17 +142,23 @@ class YiffScrollerMod(loader.Module):
                                 await message.client.send_file(
                                     message.chat_id,
                                     file_url,
-                                    caption=f"🎨 Теги: {', '.join(tags)}"
+                                    caption="Медиатека"
                                 )
                                 sent += 1
                             except Exception:
                                 continue
                             await asyncio.sleep(random.randint(5, 10))
                 except Exception:
-                    await asyncio.sleep(5)
-        await message.respond("✅ Отправка завершена.")
+                    break
+        await message.respond(f"Отправлено: {sent} из {count}.")
 
     async def stop_e6cmd(self, message):
         """Остановить e621"""
-        self.running = False
-        await utils.answer(message, "🛑 e621 остановлен.")
+        await self.on_unload()
+        await utils.answer(message, "🛑 Остановлено.")
+
+    async def on_unload(self):
+        task, self._task = self._task, None
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

@@ -1,119 +1,97 @@
 # meta developer: @DC_24V
 # requires: playwright
 
-import os
-import tempfile
+import asyncio
+import io
+from contextlib import suppress
+from html import escape
+from urllib.parse import urlsplit
+
 from .. import loader, utils
-from telethon.tl.types import DocumentAttributeFilename  # <-- добавил для 100% файла
 
 
+def _parse_request(raw):
+    parts = raw.strip().split(maxsplit=1)
+    wait = 10
+    if len(parts) == 2 and parts[0].isdecimal() and len(parts[0]) <= 2:
+        wait, url = int(parts[0]), parts[1]
+    elif len(parts) == 1 and not parts[0].isdecimal():
+        url = parts[0]
+    else:
+        raise ValueError
+    if wait > 60 or any(ch.isspace() or ord(ch) < 32 for ch in url) or "\\" in url:
+        raise ValueError
+    if "://" not in url:
+        url = "https://" + url
+    parsed = urlsplit(url)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username is not None or parsed.port == 0):
+        raise ValueError
+    return wait, url
+
+
+@loader.tds
 class WebShotMod(loader.Module):
-    """Делает полный скриншот сайта и отправляет БЕЗ СЖАТИЯ"""
+    """Скриншот страницы в PNG без сжатия Telegram."""
 
-    @loader.command()
-    async def webshotcmd(self, message):
-        """Использование: .webshot [секунды] <URL>"""
-        args = utils.get_args_raw(message).strip()
+    strings = {"name": "WebShot"}
 
-        if not args:
-            return await utils.answer(
-                message,
-                "❌ <b>Укажи URL!</b>\n\n"
-                "📌 <code>.webshot https://example.com</code>\n"
-                "📌 <code>.webshot 15 https://example.com</code>"
+    @staticmethod
+    async def _capture(playwright, url, wait):
+        browser = await playwright.chromium.launch(headless=True, timeout=30000)
+        try:
+            page = await browser.new_page(
+                viewport={"width": 1366, "height": 2000},
+                locale="ru-RU",
+                device_scale_factor=1,
+                accept_downloads=False,
             )
+            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(wait * 1000)
+            await page.evaluate("() => window.scrollTo(0, document.documentElement.scrollHeight / 3)")
+            await page.wait_for_timeout(400)
+            await page.evaluate("() => window.scrollTo(0, 0)")
+            await page.wait_for_timeout(600)
+            return await page.screenshot(full_page=True, scale="css", timeout=30000)
+        finally:
+            await browser.close()
 
-        parts = args.split(maxsplit=1)
-        wait_seconds = 10
-        url = args
-
-        if len(parts) == 2 and parts[0].isdigit():
-            wait_seconds = int(parts[0])
-            url = parts[1]
-
-        if not url.startswith(("http://", "https://")):
-            url = "https://" + url
-
-        tmp_path = None
-
+    @loader.owner
+    async def webshotcmd(self, message):
+        """[ожидание 0–60 секунд] <URL> — сделать скриншот сайта."""
+        try:
+            wait, url = _parse_request(utils.get_args_raw(message))
+        except ValueError:
+            return await utils.answer(
+                message, "Укажи HTTP(S)-адрес и необязательную задержку от 0 до 60 с.\n"
+                "<code>.webshot 5 https://example.com</code>"
+            )
         try:
             from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
         except ImportError:
             return await utils.answer(
-                message,
-                "❌ <b>Playwright не установлен!</b>\n\n"
-                "<code>pip install playwright</code>\n"
-                "<code>playwright install chromium</code>"
+                message, "Установи <code>pip install playwright</code> и "
+                "<code>playwright install chromium</code>."
             )
 
-        await utils.answer(message, f"🌐 <b>Открываю сайт...</b>\n🔗 <code>{url}</code>")
-
+        host = escape(urlsplit(url).hostname)
+        status = await utils.answer(message, f"🌐 Открываю <code>{host}</code>…")
         try:
             async with async_playwright() as pw:
-                browser = await pw.chromium.launch(headless=True)
-
-                context = await browser.new_context(
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-                    viewport={"width": 1366, "height": 2000},
-                    locale="ru-RU",
-                    device_scale_factor=1,          # <-- 1:1 пиксели
+                png = await asyncio.wait_for(self._capture(pw, url, wait), timeout=wait + 100)
+            if not png:
+                return await utils.answer(status, "❌ Скриншот пустой.")
+            with io.BytesIO(png) as file:
+                file.name = f"webshot_{wait}s.png"
+                await message.client.send_file(
+                    message.chat_id, file=file, force_document=True,
+                    caption=f"🌐 <b>WebShot</b> · <code>{host}</code> · {wait} с",
+                    parse_mode="html", reply_to=message.reply_to_msg_id,
                 )
+        except (PlaywrightTimeout, asyncio.TimeoutError):
+            return await utils.answer(status, "⌛ Страница не ответила вовремя.")
+        except Exception as exc:
+            return await utils.answer(status, f"❌ Не удалось сделать или отправить снимок ({type(exc).__name__}).")
 
-                page = await context.new_page()
-
-                await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-
-                await utils.answer(message, f"⏳ <b>Жду {wait_seconds} сек...</b>")
-                await page.wait_for_timeout(wait_seconds * 1000)
-
-                # лёгкий скролл для lazy-load
-                await page.evaluate("() => window.scrollTo(0, document.body.scrollHeight / 3)")
-                await page.wait_for_timeout(400)
-                await page.evaluate("() => window.scrollTo(0, 0)")
-                await page.wait_for_timeout(600)
-
-                await utils.answer(message, "📸 <b>Делаю скриншот...</b>")
-
-                with tempfile.NamedTemporaryFile(suffix=".png", delete=False, prefix="webshot_") as f:
-                    tmp_path = f.name
-
-                await page.screenshot(
-                    path=tmp_path,
-                    full_page=True,
-                    scale="css",           # <-- ИСПРАВИЛ ЗДЕСЬ!
-                    omit_background=False
-                )
-
-                await browser.close()
-
-            if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
-                return await utils.answer(message, "❌ Скриншот пустой.")
-
-            # === ОТПРАВКА КАК НАСТОЯЩИЙ ФАЙЛ (без сжатия) ===
-            await message.client.send_file(
-                entity=message.to_id,
-                file=tmp_path,
-                caption=f"🌐 <b>WebShot</b>\n🔗 <code>{url}</code>\n⏱ {wait_seconds} сек",
-                parse_mode="html",
-                reply_to=getattr(message, "reply_to_msg_id", None),
-                force_document=True,
-                attributes=[DocumentAttributeFilename(file_name=f"webshot_{wait_seconds}s.png")],
-            )
-
-            # чистка
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except:
-                    pass
-
-            try:
-                await message.delete()
-            except:
-                pass
-
-        except Exception as e:
-            await utils.answer(
-                message,
-                f"❌ <b>Ошибка:</b> <code>{type(e).__name__}: {str(e)[:400]}</code>"
-        )
+        with suppress(Exception):
+            await status.delete()

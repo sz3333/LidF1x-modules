@@ -1,7 +1,10 @@
-#meta developer: @DC_24V
+# meta developer: @DC_24V
+# requires: psutil
 import asyncio
 import contextlib
-import os
+import re
+import subprocess
+from html import escape
 import platform
 import sys
 import time
@@ -21,16 +24,16 @@ def seconds_to_readable(seconds: int) -> str:
 
 def get_usage_bar(percent: float, length: int = 10) -> str:
     """Create a visual usage bar"""
-    filled = int((percent / 100) * length)
+    filled = int(min(100, max(0, percent)) / 100 * length)
     empty = length - filled
-    
+
     if percent >= 90:
         bar_color = "🔴"
     elif percent >= 70:
         bar_color = "🟡"
     else:
         bar_color = "🟢"
-        
+
     return f"{'█' * filled}{'░' * empty} {bar_color}"
 
 def get_temp_emoji(temp: float) -> str:
@@ -63,7 +66,7 @@ class EnhancedServerInfoMod(loader.Module):
             "│\n"
             "├ 🌡️ <b>Temperature:</b> {temperature}\n"
             "├ 💨 <b>Cooling:</b> {fan_speed}\n"
-            "├ 📡 <b>Network:</b> <code>{ping} ms</code> {ping_status}\n"
+            "├ 📡 <b>Network:</b> <code>{ping}</code> {ping_status}\n"
             "│\n"
             "├─ <b>🔧 System Details</b> ─┤\n"
             "│\n"
@@ -81,14 +84,12 @@ class EnhancedServerInfoMod(loader.Module):
     @loader.command()
     async def enhancedinfo(self, message: Message):
         """🚀 Show beautiful detailed server info"""
-        loading_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-        
-        # Animated loading
-        for i in range(3):
-            for frame in loading_frames[:3]:
-                await utils.answer(message, f"⚡ <b>Scanning system resources...</b> <code>{frame}</code>")
-                await asyncio.sleep(0.1)
+        status = await utils.answer(message, self.strings("loading"))
+        info = await asyncio.to_thread(self._collect_info)
+        await utils.answer(status, self.strings("servinfo").format(**info))
 
+    @staticmethod
+    def _collect_info():
         info = {}
 
         # CPU Info
@@ -100,7 +101,7 @@ class EnhancedServerInfoMod(loader.Module):
             info["cpu_freq"] = round(cpu_freq, 2)
 
         with contextlib.suppress(Exception):
-            cpu_load = psutil.cpu_percent()
+            cpu_load = psutil.cpu_percent(interval=0.25)
             info["cpu_load"] = cpu_load
             info["cpu_bar"] = get_usage_bar(cpu_load)
 
@@ -122,25 +123,22 @@ class EnhancedServerInfoMod(loader.Module):
 
         # Kernel and OS Info
         with contextlib.suppress(Exception):
-            info["kernel"] = platform.release()
+            info["kernel"] = escape(platform.release())
 
         with contextlib.suppress(Exception):
             info["arch"] = platform.architecture()[0]
 
-        with contextlib.suppress(Exception):
-            system = os.popen("cat /etc/*release").read()
-            b = system.find('PRETTY_NAME="') + 13
-            os_name = system[b : system.find('"', b)]
-            # Shorten long OS names
-            if len(os_name) > 25:
-                os_name = os_name[:22] + "..."
-            info["os"] = os_name if os_name else "Unknown Linux"
+        info["os"] = escape(platform.system())
+        with contextlib.suppress(AttributeError, OSError):
+            info["os"] = escape(platform.freedesktop_os_release().get("PRETTY_NAME", platform.system())[:60])
 
         # Temperature and Fan Speed
         with contextlib.suppress(Exception):
             temps = psutil.sensors_temperatures()
-            if "coretemp" in temps:
-                temp_val = temps['coretemp'][0].current
+            readings = [sensor.current for chip in ("coretemp", "k10temp", "cpu_thermal", "acpitz")
+                        for sensor in temps.get(chip, []) if sensor.current is not None and 0 < sensor.current < 150]
+            if readings:
+                temp_val = max(readings)
                 temp_emoji = get_temp_emoji(temp_val)
                 info["temperature"] = f"<code>{temp_val}°C</code> {temp_emoji}"
             else:
@@ -159,26 +157,25 @@ class EnhancedServerInfoMod(loader.Module):
             else:
                 info["fan_speed"] = "<code>N/A</code> ❔"
 
-        # Ping with visual indicator
-        with contextlib.suppress(Exception):
-            start = time.time()
-            os.system("ping -c 1 8.8.8.8 > /dev/null 2>&1")
-            ping_val = round((time.time() - start) * 1000, 2)
-            info["ping"] = ping_val
-            
-            if ping_val < 50:
-                info["ping_status"] = "🟢"
-            elif ping_val < 150:
-                info["ping_status"] = "🟡"
-            else:
-                info["ping_status"] = "🔴"
+        # Show the measured RTT only if ping actually succeeded.
+        info.update(ping="N/A", ping_status="❔")
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            result = subprocess.run(
+                ["ping", "-n", "-c", "1", "8.8.8.8"], capture_output=True,
+                text=True, errors="replace", timeout=3, check=True,
+            )
+            match = re.search(r"time[=<]([0-9]+(?:[.,][0-9]+)?)\s*ms", result.stdout)
+            if match:
+                latency = float(match[1].replace(",", "."))
+                info["ping"] = f"{latency:g} ms"
+                info["ping_status"] = "🟢" if latency < 50 else "🟡" if latency < 150 else "🔴"
 
         # Uptime with emoji
         with contextlib.suppress(Exception):
             uptime_seconds = time.time() - psutil.boot_time()
             uptime_str = seconds_to_readable(int(uptime_seconds))
             info["uptime"] = uptime_str
-            
+
             days = int(uptime_seconds / 86400)
             if days > 30:
                 info["uptime_emoji"] = "🏆"
@@ -201,31 +198,17 @@ class EnhancedServerInfoMod(loader.Module):
         with contextlib.suppress(Exception):
             users = psutil.users()
             unique_users = {user.name for user in users}
-            if len(unique_users) > 3:
-                info["users"] = f"{len(unique_users)} users"
-            else:
-                info["users"] = ", ".join(unique_users) if unique_users else "None"
+            info["users"] = len(unique_users)
 
         # Timestamp
         info["timestamp"] = time.strftime("%H:%M:%S")
 
-        # Fill missing values
-        for key, value in info.items():
-            if value is None or (isinstance(value, str) and not value):
+        for key in (
+            "cpu_cores", "cpu_freq", "cpu_load", "cpu_bar", "ram_used", "ram_total",
+            "ram_percent", "ram_bar", "disk_used", "disk_total", "disk_percent", "disk_bar",
+            "temperature", "fan_speed", "os", "kernel", "arch", "python", "uptime",
+            "uptime_emoji", "users", "processes",
+        ):
+            if info.get(key) in (None, ""):
                 info[key] = "N/A"
-
-        # Ensure all required keys exist
-        required_keys = [
-            "cpu_cores", "cpu_freq", "cpu_load", "cpu_bar",
-            "ram_used", "ram_total", "ram_percent", "ram_bar",
-            "disk_used", "disk_total", "disk_percent", "disk_bar",
-            "temperature", "fan_speed", "ping", "ping_status",
-            "os", "kernel", "arch", "python", "uptime", "uptime_emoji",
-            "users", "processes", "timestamp"
-        ]
-        
-        for key in required_keys:
-            if key not in info:
-                info[key] = "N/A"
-
-        await utils.answer(message, self.strings("servinfo").format(**info))
+        return info

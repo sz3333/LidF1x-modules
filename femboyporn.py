@@ -5,34 +5,32 @@ import random
 
 
 class FemboyPickerMod(loader.Module):
-    """Это просто фембой порно, какого вообще хуя ."""
+    """Личная медиатека. Отправка только в Избранное."""
     strings = {"name": " FemboyPorn"}
 
-    async def client_ready(self, client, db):
-        self.client = client
-        self.db = db
+    def __init__(self):
+        self.config = loader.ModuleConfig(
+            loader.ConfigValue("channels", [], "Источники личной медиатеки",
+                               validator=loader.validators.Series())
+        )
 
-        # Список ссылок на каналы (каналы можно добавить)
-        self.channels = [
-            "https://t.me/+s5sOl_ZyC2YwYzIy",
-            "https://t.me/+cfc6yMw10n03Y2Ji",
-            "https://t.me/+VCeDbzVfq6s4Mzli",
-            "https://t.me/+S-ho28mkiGliMmY6",
-            "https://t.me/+OuiVJIXxWxBjZTcy"
-        ]
-
+    @loader.owner
     async def fpcmd(self, message):
-        """ фембой порно(wtf)
-        Использование: .fp [photo|video] (можно не указывать для рандома)
-        """
+        """[photo|video] — личная медиатека в Избранном."""
+        if message.chat_id != self.tg_id:
+            return await utils.answer(message, "🔒 Только в Избранном.")
+        channels = self.config["channels"]
+        if not channels:
+            return await utils.answer(message, "Медиатека пуста.")
         args = utils.get_args_raw(message)
         media_types = ["photo", "video"]
-        media_filter = args.lower() if args.lower() in media_types else None
+        if args and args.lower() not in media_types:
+            return await utils.answer(message, "Неизвестный формат медиа.")
+        media_filter = args.lower() or None
 
-        selected_channel = random.choice(self.channels)
+        selected_channel = random.choice(channels)
 
         try:
-            # Получаем последние 100 сообщений из канала (можно изменить)
             messages = []
             async for msg in self.client.iter_messages(selected_channel, limit=300):
                 if media_filter == "photo" and msg.photo:
@@ -43,7 +41,7 @@ class FemboyPickerMod(loader.Module):
                     messages.append(msg)
 
             if not messages:
-                await message.edit(f"❌ В канале {selected_channel} нет подходящих медиа.")
+                await message.edit("❌ Нет подходящих медиа.")
                 return
 
             random_msg = random.choice(messages)
@@ -55,5 +53,5 @@ class FemboyPickerMod(loader.Module):
             )
             await message.delete()
 
-        except Exception as e:
-            await message.edit(f"❌ Ошибка при получении данных из канала {selected_channel}: {e}")
+        except Exception:
+            await utils.answer(message, "❌ Не удалось получить медиа.")

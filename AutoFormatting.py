@@ -1,4 +1,4 @@
-__version__ = (1, 0, 0)
+__version__ = (1, 1, 0)
 
 # ███╗░░░███╗███████╗░█████╗░██████╗░░█████╗░░██╗░░░░░░░██╗░██████╗░██████╗
 # ████╗░████║██╔════╝██╔══██╗██╔══██╗██╔══██╗░██║░░██╗░░██║██╔════╝██╔════╝
@@ -14,14 +14,15 @@ __version__ = (1, 0, 0)
 # meta developer: @mead0wssMods && forked by LidF1x
 # meta banner: https://x0.at/yCcx.jpg
 
-from telethon import events
+import logging
+from html import escape
 from .. import loader, utils
 
 
 @loader.tds
 class AutoFormatting(loader.Module):
     """Модуль для автоматического форматирования текста в <pre><code> теги."""
-    
+
     strings = {"name": "AutoFormatting"}
 
     def __init__(self):
@@ -29,26 +30,28 @@ class AutoFormatting(loader.Module):
         self.quotes_enabled = False
         self.language = "python"
         self.available_languages = [
-            "python", "javascript", "html", "css", "bash", "json", 
-            "xml", "sql", "php", "java", "cpp", "c", "go", "rust", 
+            "python", "javascript", "html", "css", "bash", "json",
+            "xml", "sql", "php", "java", "cpp", "c", "go", "rust",
             "ruby", "swift", "kotlin", "typescript", "yaml", "markdown"
         ]
 
-    async def format_message(self, message):
-        content = message.text
-        if not content:
-            return
+    async def client_ready(self):
+        self.enabled = self.get("enabled", False)
+        self.quotes_enabled = self.get("quotes", False)
+        language = self.get("language", "python")
+        if language in self.available_languages:
+            self.language = language
 
-        if self.quotes_enabled:
+    def _format(self, content, language):
+        if self.enabled and self.quotes_enabled and len(content) <= 4094:
             content = f'"{content}"'
-
-        formatted_content = f'<pre><code class="language-{self.language}">{content}</code></pre>'
-        await message.edit(formatted_content, parse_mode="HTML")
+        return f'<pre><code class="language-{language}">{escape(content, quote=False)}</code></pre>'
 
     @loader.command()
     async def autoformat(self, message):
         """Включает или отключает автоформатирование в <pre><code>."""
         self.enabled = not self.enabled
+        self.set("enabled", self.enabled)
         status = "включено" if self.enabled else "выключено"
         await utils.answer(
             message,
@@ -68,8 +71,9 @@ class AutoFormatting(loader.Module):
                 parse_mode="HTML",
             )
             return
-        
+
         self.quotes_enabled = not self.quotes_enabled
+        self.set("quotes", self.quotes_enabled)
         status = "включены" if self.quotes_enabled else "выключены"
         quote_text = 'оборачиваться в "кавычки"' if self.quotes_enabled else 'без кавычек'
         await utils.answer(
@@ -94,9 +98,10 @@ class AutoFormatting(loader.Module):
             )
             return
 
-        language = args.lower()
+        language = args.strip().lower()
         if language in self.available_languages:
             self.language = language
+            self.set("language", language)
             await utils.answer(
                 message,
                 f"🪐 <b>Язык изменен на:</b> <code>{self.language}</code> ʕ·ᴥ·ʔ",
@@ -105,7 +110,7 @@ class AutoFormatting(loader.Module):
         else:
             await utils.answer(
                 message,
-                f"🪐 <b>Неизвестный язык:</b> <code>{language}</code>\n"
+                f"🪐 <b>Неизвестный язык:</b> <code>{escape(language)}</code>\n"
                 f"Используйте <code>.aflang</code> без параметров для списка языков",
                 parse_mode="HTML",
             )
@@ -121,18 +126,14 @@ class AutoFormatting(loader.Module):
                 parse_mode="HTML",
             )
             return
-        
-        content = args
-        if self.enabled and self.quotes_enabled:
-            content = f'"{content}"'
-            
-        formatted_content = f'<pre><code class="language-{self.language}">{content}</code></pre>'
+
+        formatted_content = self._format(args, self.language)
         await utils.answer(message, formatted_content, parse_mode="HTML")
 
     @loader.command()
     async def formatlang(self, message):
         """Форматирует текст с указанием языка. Использование: .formatlang python print("hello")"""
-        args = utils.get_args_raw(message).split(" ", 1)
+        args = utils.get_args_raw(message).split(maxsplit=1)
         if len(args) < 2:
             await utils.answer(
                 message,
@@ -140,21 +141,18 @@ class AutoFormatting(loader.Module):
                 parse_mode="HTML",
             )
             return
-        
+
         language, code = args
+        language = language.lower()
         if language not in self.available_languages:
             await utils.answer(
                 message,
-                f"🪐 <b>Неизвестный язык:</b> <code>{language}</code>",
+                f"🪐 <b>Неизвестный язык:</b> <code>{escape(language)}</code>",
                 parse_mode="HTML",
             )
             return
-        
-        content = code
-        if self.enabled and self.quotes_enabled:
-            content = f'"{content}"'
-            
-        formatted_content = f'<pre><code class="language-{language}">{content}</code></pre>'
+
+        formatted_content = self._format(code, language)
         await utils.answer(message, formatted_content, parse_mode="HTML")
 
     @loader.command()
@@ -178,15 +176,16 @@ class AutoFormatting(loader.Module):
 
     @loader.watcher(out=True)
     async def message_watcher(self, message):
-        if not message.text:
+        content = getattr(message, "raw_text", None)
+        if not self.enabled or not content or not getattr(message, "out", False):
             return
-            
-        commands = [".autoformat", ".afquotes", ".aflang", ".formatnow", ".formatlang", ".formatstatus"]
-        text_lower = message.text.lower()
-        
-        for cmd in commands:
-            if text_lower.startswith(cmd):
-                return
-        
-        if self.enabled:
-            await self.format_message(message)
+        if (getattr(message, "edit_date", None) or getattr(message, "via_bot_id", None)
+                or getattr(message, "fwd_from", None) or getattr(message, "media", None)
+                or getattr(message, "entities", None)):
+            return
+        if content.lstrip().startswith((self.get_prefix() or ".", "/")):
+            return
+        try:
+            await message.edit(self._format(content, self.language), parse_mode="HTML")
+        except Exception as exc:
+            logging.getLogger(__name__).debug("AutoFormatting: %s", type(exc).__name__)

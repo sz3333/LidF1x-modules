@@ -1,8 +1,10 @@
 # meta developer: LidF1x
-# meta version: 2.0.0
+# meta version: 2.1.0
 
 import asyncio
 import random
+import time
+from html import escape
 
 from telethon.tl.types import User, Chat, Channel
 from telethon.errors import ChatAdminRequiredError, UserAdminInvalidError, FloodWaitError
@@ -24,9 +26,13 @@ class DeletedCounterMod(loader.Module):
         return isinstance(user, User) and user.deleted
 
     @staticmethod
+    def _percent(part, total):
+        return 100 * part / total if total else 0.0
+
+    @staticmethod
     def _chat_title(entity) -> str:
         if hasattr(entity, "title") and entity.title:
-            return entity.title
+            return escape(entity.title)
         return "Без названия"
 
     @staticmethod
@@ -50,8 +56,10 @@ class DeletedCounterMod(loader.Module):
         total = len(pm_dialogs)
         total_no_bots = sum(1 for d in pm_dialogs if not d.entity.bot)
 
+        deleted_no_bots = sum(not d.entity.bot for d in deleted)
+
         lines = []
-        for d in deleted:
+        for d in deleted[:10]:
             u = d.entity
             uid = u.id
             lines.append(f"  • <a href='tg://user?id={uid}'>Deleted Account</a> (<code>{uid}</code>)")
@@ -64,8 +72,8 @@ class DeletedCounterMod(loader.Module):
             f"👤 Всего диалогов: <b>{total}</b>\n"
             f"👤 Без ботов: <b>{total_no_bots}</b>\n"
             f"🗑 Удалённых: <b>{len(deleted)}</b>\n"
-            f"📊 Доля: <b>{len(deleted) / total * 100:.1f}%</b>\n"
-            f"📊 Доля без ботов: <b>{len(deleted) / total_no_bots * 100:.1f}%</b>\n\n"
+            f"📊 Доля: <b>{self._percent(len(deleted), total):.1f}%</b>\n"
+            f"📊 Доля без ботов: <b>{self._percent(deleted_no_bots, total_no_bots):.1f}%</b>\n\n"
             + (f"<blockquote>{preview}{more}</blockquote>" if deleted else "✅ Удалённых аккаунтов не найдено.")
         )
         await utils.answer(status, text)
@@ -76,6 +84,8 @@ class DeletedCounterMod(loader.Module):
 
     async def delchatcmd(self, message):
         """Посчитать удалённых участников в текущем чате"""
+        if message.is_private:
+            return await utils.answer(message, "⚠️ Откройте группу или канал.")
         chat = await message.get_chat()
         status = await utils.answer(message, "💫 <b>Сканирую участников чата…</b>")
 
@@ -87,15 +97,15 @@ class DeletedCounterMod(loader.Module):
         deleted = [m for m in members if self._is_deleted(m)]
         total = len(members)
 
-        lines = [f"  • <code>{u.id}</code>" for u in deleted[:15]]
+        preview = "\n".join(f"  • <code>{u.id}</code>" for u in deleted[:15])
         more = f"\n  <i>…и ещё {len(deleted) - 15}</i>" if len(deleted) > 15 else ""
 
         text = (
             f"<emoji document_id=5449449325434266744>❄️</emoji> <b>Удалённые в «{self._chat_title(chat)}»</b>\n\n"
             f"👥 Всего участников: <b>{total}</b>\n"
             f"🗑 Удалённых: <b>{len(deleted)}</b>\n"
-            f"📊 Доля: <b>{len(deleted) / total * 100:.1f}%</b>\n\n"
-            + (f"<blockquote>{''.join(lines)}{more}</blockquote>" if deleted else "✅ Удалённых аккаунтов не найдено.")
+            f"📊 Доля: <b>{self._percent(len(deleted), total):.1f}%</b>\n\n"
+            + (f"<blockquote>{preview}{more}</blockquote>" if deleted else "✅ Удалённых аккаунтов не найдено.")
         )
         await utils.answer(status, text)
 
@@ -103,8 +113,11 @@ class DeletedCounterMod(loader.Module):
     # .delkick — кикнуть удалённых из текущего чата
     # ──────────────────────────────────────────────
 
+    @loader.owner
     async def delkickcmd(self, message):
         """Кикнуть всех удалённых участников из текущего чата"""
+        if message.is_private:
+            return await utils.answer(message, "⚠️ Откройте группу или канал.")
         chat = await message.get_chat()
         status = await utils.answer(message, "💫 <b>Получаю список участников…</b>")
 
@@ -118,16 +131,25 @@ class DeletedCounterMod(loader.Module):
         if not deleted:
             return await utils.answer(status, "✅ <b>Удалённых аккаунтов нет — чат чист.</b>")
 
+        if utils.get_args_raw(message).strip() != "--confirm":
+            return await utils.answer(
+                status, f"Найдено удалённых аккаунтов: <b>{len(deleted)}</b>. "
+                "Для исключения выполните <code>.delkick --confirm</code>."
+            )
+
         kicked = 0
         failed = 0
 
+        last_update = None
         for i, user in enumerate(deleted, 1):
-            bar = self._progress_bar(i, len(deleted))
-            await utils.answer(
-                status,
-                f"🔄 <b>Кикаю удалённых…</b>\n"
-                f"<code>[{bar}]</code> {i}/{len(deleted)}"
-            )
+            if last_update is None or time.monotonic() - last_update >= 3:
+                last_update = time.monotonic()
+                bar = self._progress_bar(i, len(deleted))
+                await utils.answer(
+                    status,
+                    f"🔄 <b>Кикаю удалённых…</b>\n"
+                    f"<code>[{bar}]</code> {i}/{len(deleted)}"
+                )
             try:
                 await message.client.kick_participant(chat, user)
                 kicked += 1
@@ -168,15 +190,17 @@ class DeletedCounterMod(loader.Module):
         top_chats = []  # (count, title)
         errors = 0
 
+        last_update = None
         for i, d in enumerate(groups, 1):
-            bar = self._progress_bar(i, len(groups))
-            await utils.answer(
-                status,
-                f"🔍 <b>Сканирую чаты…</b>\n"
-                f"<code>[{bar}]</code> {i}/{len(groups)}\n"
-                f"💬 <i>{self._chat_title(d.entity)}</i>"
-            )
-
+            if last_update is None or time.monotonic() - last_update >= 3:
+                last_update = time.monotonic()
+                bar = self._progress_bar(i, len(groups))
+                await utils.answer(
+                    status,
+                    f"🔍 <b>Сканирую чаты…</b>\n"
+                    f"<code>[{bar}]</code> {i}/{len(groups)}\n"
+                    f"💬 <i>{self._chat_title(d.entity)}</i>"
+                )
             try:
                 members = await message.client.get_participants(d.entity)
                 count = sum(1 for m in members if self._is_deleted(m))
@@ -184,7 +208,7 @@ class DeletedCounterMod(loader.Module):
                 total_deleted += count
                 if count > 0:
                     top_chats.append((count, self._chat_title(d.entity)))
-            except (ChatAdminRequiredError, Exception):
+            except Exception:
                 errors += 1
 
             await asyncio.sleep(random.uniform(0.3, 0.7))
@@ -198,9 +222,9 @@ class DeletedCounterMod(loader.Module):
         text = (
             f"<emoji document_id=5449449325434266744>❄️</emoji> <b>Итог полного сканирования</b>\n\n"
             f"💬 Просканировано чатов: <b>{scanned}</b>\n"
-            f"⚠️ Пропущено (нет доступа): <b>{errors}</b>\n"
+            f"⚠️ Пропущено из-за ошибок: <b>{errors}</b>\n"
             f"🗑 Итого удалённых: <b>{total_deleted}</b>\n\n"
-            + (f"🏆 <b>Топ чатов с удалёнными:</b>\n{top_lines}" if top_chats else "✅ Удалённых аккаунтов нигде не найдено.")
+            + (f"🏆 <b>Топ чатов с удалёнными:</b>\n{top_lines}" if top_chats else "✅ В проверенных чатах удалённых аккаунтов нет.")
         )
         await utils.answer(status, text)
 
@@ -211,16 +235,15 @@ class DeletedCounterMod(loader.Module):
     async def delinfocmd(self, message):
         """Справка по модулю"""
         text = (
-            "🐾 <b>DeletedCounter v2.0 — справка</b>\n\n"
+            "🐾 <b>DeletedCounter v2.1 — справка</b>\n\n"
             "<b>Команды:</b>\n"
             "• <code>.delpm</code> — удалённые аккаунты в ЛС\n"
             "• <code>.delchat</code> — удалённые в текущем чате\n"
-            "• <code>.delkick</code> — кикнуть удалённых из текущего чата\n"
+            "• <code>.delkick</code> — проверка, с <code>--confirm</code> — исключение\n"
             "• <code>.delall</code> — полное сканирование всех групп\n"
             "• <code>.delinfo</code> — эта справка\n\n"
             "<b>Как определяется удалённый аккаунт:</b>\n"
             "→ <code>user.deleted == True</code>\n"
-            "→ нет имени, нет username\n\n"
             "<b>Примечания:</b>\n"
             "• Кик требует прав администратора\n"
             "• <code>.delall</code> может работать долго в зависимости от количества чатов\n"
