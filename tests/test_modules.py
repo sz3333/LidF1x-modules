@@ -45,6 +45,9 @@ def load(name):
     for path in ("telethon", "telethon.tl.types", "telethon.errors", "telethon.errors.rpcerrorlist",
                  "telethon.utils", "bot.inline.types", "markdown_it"):
         mocks[path] = MagicMock()
+    for name_ in ("ChannelInvalidError", "ChannelPrivateError", "UsernameInvalidError",
+                  "UsernameNotOccupiedError", "FloodWaitError"):
+        setattr(mocks["telethon.errors"], name_, type(name_, (Exception,), {}))
     mocks["telethon.tl.types"].User = type("User", (), {})
     with patch.dict(sys.modules, mocks):
         spec.loader.exec_module(module)
@@ -221,3 +224,30 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             data = bot._collect_info()
         self.assertEqual(data["ping"], "N/A")
         self.assertIn("CPU", bot.strings["servinfo"].format(**data))
+
+    async def test_gallery_legacy_config(self):
+        m, bot = load("FurryFemboyNSFW")
+        bot.config["channels"] = ["@missing, empty, @valid", "VALID", " "]
+        bot.client = NS(get_messages=AsyncMock(side_effect=[
+            ValueError("unknown"), NS(total=0), NS(total=1), NS(total=1)
+        ]))
+        bot.inline = NS(gallery=AsyncMock())
+        m.utils.ascii_face = lambda: ""
+        with patch.object(m.random, "shuffle", lambda items: None):
+            await bot.furrcmd(NS(chat_id=42))
+            callback = bot.inline.gallery.await_args.kwargs["next_handler"]
+            self.assertEqual(await callback(), "https://t.me/valid/1")
+            self.assertEqual(await callback(), "https://t.me/valid/1")
+        calls = bot.client.get_messages.await_args_list
+        self.assertEqual([c.args[0] for c in calls], ["missing", "empty", "valid", "valid"])
+        self.assertEqual(bot.config["channels"][0], "@missing, empty, @valid")
+
+    async def test_gallery_all_unavailable(self):
+        m, bot = load("FurryFemboyNSFW")
+        bot.config["channels"] = "missing, @missing"
+        bot.client = NS(get_messages=AsyncMock(side_effect=ValueError()))
+        bot.inline = NS(gallery=AsyncMock())
+        await bot.furrcmd(NS(chat_id=42))
+        bot.client.get_messages.assert_awaited_once()
+        bot.inline.gallery.assert_not_awaited()
+        self.assertEqual(m.utils.answer.await_args.args[1], bot.strings["channel_error"])

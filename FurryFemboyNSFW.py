@@ -1,4 +1,4 @@
-__version__ = (0, 1, 0)
+__version__ = (0, 1, 1)
 
 # This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 # If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
@@ -10,6 +10,8 @@ __version__ = (0, 1, 0)
 
 from .. import loader, utils
 from telethon.tl.types import Message
+from telethon.errors import (ChannelInvalidError, ChannelPrivateError,
+                             UsernameInvalidError, UsernameNotOccupiedError, FloodWaitError)
 import random, asyncio, aiohttp
 
 @loader.tds
@@ -25,7 +27,7 @@ class YiffScrollerMod(loader.Module):
         "error": "Упс... что-то поломалось 🧨",
         "cleared": "Кеш очищен! Чисто как в ванной после тебя 🛁",
         "info": "📦 В кеше: <b>{}</b> медиа\n🔁 Запросов: <b>{}</b>",
-        "channel_error": "Все каналы недоступны 😿 Попробуй добавить свой канал командой .furrset <канал>",
+        "channel_error": "Нет доступных каналов с сообщениями.",
         "channel_set": "✅ Канал установлен: <b>{}</b>",
     }
 
@@ -46,23 +48,69 @@ class YiffScrollerMod(loader.Module):
             )
         )
 
-    async def send_furry(self):
-        """Фурри? фурри"""
-        channel = random.choice(self.config['channels'])
-        msgs = (await self.client.get_messages(channel, limit=0)).total
-        return f"https://t.me/{channel[1:]}/{random.randint(1, msgs)}"
+    def _gallery_channels(self):
+        # Старые конфиги могут содержать несколько имён внутри одного элемента.
+        entries = self.config["channels"] or []
+        if isinstance(entries, str):
+            entries = [entries]
+        names = {}
+        for entry in entries:
+            if not isinstance(entry, str):
+                continue
+            for value in entry.split(","):
+                name = value.strip().removeprefix("@")
+                if name:
+                    names.setdefault(name.casefold(), name)
+        return list(names.values())
+
+    async def send_furry(self, channels):
+        candidates = channels.copy()
+        random.shuffle(candidates)
+        for channel in candidates:
+            try:
+                total = (await self.client.get_messages(channel, limit=0)).total
+            except (ValueError, ChannelInvalidError, ChannelPrivateError,
+                    UsernameInvalidError, UsernameNotOccupiedError):
+                total = 0
+            if not total:
+                if channel in channels:
+                    channels.remove(channel)
+                continue
+            return f"https://t.me/{channel}/{random.randint(1, total)}"
+        return []
 
     @loader.command(ru_doc="Открыть скроллер пикч🐾")
     async def furrcmd(self, message: Message):
         """Open furry scroller"""
         if message.chat_id != self.tg_id:
             return await utils.answer(message, "🔒 Только в Избранном.")
-        if not self.config["channels"]:
+        channels = self._gallery_channels()
+        if not channels:
             return await utils.answer(message, "Медиатека пуста.")
-        await message.delete()
+
+        async def fetch():
+            try:
+                return await self.send_furry(channels)
+            except FloodWaitError:
+                channels.clear()
+                return []
+            except (OSError, asyncio.TimeoutError):
+                return []
+
+        first = await fetch()
+        if not first:
+            return await utils.answer(message, self.strings("channel_error"))
+
+        async def next_photo():
+            nonlocal first
+            if first:
+                result, first = first, None
+                return result
+            return await fetch()
+
         await self.inline.gallery(
             message=message,
-            next_handler=self.send_furry,
+            next_handler=next_photo,
             caption=f"<i>🐾 YiffScroller {utils.ascii_face()}</i>",
         )
 
