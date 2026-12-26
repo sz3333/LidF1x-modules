@@ -197,11 +197,25 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invite_preview(self):
         m, bot = load("membersstealer")
-        bot._managed_chat = lambda entity: True
-        client = NS(get_entity=AsyncMock(return_value=NS(id=1)))
+        m.Chat = type("Chat", (), {"creator": False, "admin_rights": None})
+        m.Channel = type("Channel", (), {})
+        source, target = m.Chat(), m.Chat()
+        source.id, target.id = 1, 2
+        client = NS(get_entity=AsyncMock(return_value=source))
         await bot.stealcmd(NS(args="1", is_private=False, client=client,
-                              get_chat=AsyncMock(return_value=NS(id=2, creator=True))))
+                              get_chat=AsyncMock(return_value=target)))
         self.assertIn("--confirm", m.utils.answer.await_args.args[1])
+
+        async def participants(chat):
+            if chat is source:
+                yield NS(id=3, deleted=False, is_self=False)
+
+        client.iter_participants = participants
+        bot._invite = AsyncMock()
+        with patch.object(m.asyncio, "sleep", new_callable=AsyncMock):
+            await bot.stealcmd(NS(args="1 --confirm", is_private=False, client=client,
+                                  get_chat=AsyncMock(return_value=target)))
+        bot._invite.assert_awaited_once_with(client, target, unittest.mock.ANY)
 
     async def test_kisik_stop(self):
         _, bot = load("KisikAuto")

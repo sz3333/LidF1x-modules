@@ -1,7 +1,7 @@
 # meta developer: @xdesai && LidF1x
 # Команда steal вынесена из ChatModule в отдельный модуль
 
-__version__ = (0, 1, 0)
+__version__ = (0, 1, 1)
 
 import asyncio
 
@@ -30,7 +30,8 @@ class MembersStealer(loader.Module):
         "invalid_args": "❌ <b>Неверные аргументы.</b>\nПример: <code>.steal -1001234567890</code> или <code>.steal -1001234567890 nobot</code>",
         "not_a_chat": "❌ <b>Команду нужно писать в группе/канале, куда добавлять участников.</b>",
         "chat_unavailable": "❌ <b>Чат-источник недоступен или приватный.</b>",
-        "no_rights": "❌ <b>Нужны права администратора в обеих группах и право приглашения в целевой чат.</b>",
+        "cannot_list": "❌ Telegram не разрешил просмотреть список участников.",
+        "cannot_invite": "❌ Telegram не разрешил приглашать участников в целевой чат.",
         "start": "⏳ <b>Начинаю добавление.</b> К добавлению: <code>{count}</code>",
         "flood_wait": "⏳ <b>FloodWait.</b> Telegram просит подождать <code>{seconds}</code> сек. Остановлено.\nДобавлено: <code>{added}</code> | Не удалось: <code>{failed}</code>",
         "nothing": "🤷 <b>Некого добавлять — все уже здесь.</b>",
@@ -49,12 +50,6 @@ class MembersStealer(loader.Module):
 
     async def on_unload(self):
         self._stopped = True
-
-    @staticmethod
-    def _managed_chat(entity):
-        return isinstance(entity, (Chat, Channel)) and (
-            getattr(entity, "creator", False) or getattr(entity, "admin_rights", None)
-        )
 
     @staticmethod
     async def _invite(client, target, user):
@@ -104,15 +99,13 @@ class MembersStealer(loader.Module):
             await utils.answer(message, self.strings("chat_unavailable"))
             return
 
-        if not self._managed_chat(source) or not self._managed_chat(target):
-            return await utils.answer(message, self.strings("no_rights"))
+        if not isinstance(source, (Chat, Channel)) or not isinstance(target, (Chat, Channel)):
+            return await utils.answer(message, "Источник и получатель должны быть группами или каналами.")
         if type(source) is type(target) and source.id == target.id:
             return await utils.answer(message, "Источник и получатель совпадают.")
-        if not target.creator and not getattr(target.admin_rights, "invite_users", False):
-            return await utils.answer(message, self.strings("no_rights"))
         if "--confirm" not in flags:
             return await utils.answer(
-                message, "Права проверены. Приглашения не отправлены. "
+                message, "Чаты найдены. Приглашения не отправлены. "
                 "Убедитесь, что участники согласились на перенос. "
                 "Для запуска добавьте <code>--confirm</code> в конец команды."
             )
@@ -127,7 +120,7 @@ class MembersStealer(loader.Module):
                 and not (nobot and u.bot)
             ]
         except ChatAdminRequiredError:
-            await utils.answer(message, self.strings("no_rights"))
+            await utils.answer(message, self.strings("cannot_list"))
             return
         except Exception:
             await utils.answer(message, self.strings("chat_unavailable"))
@@ -157,7 +150,7 @@ class MembersStealer(loader.Module):
                 await utils.answer(status, self.strings("peer_flood"))
                 return
             except ChatAdminRequiredError:
-                await utils.answer(status, self.strings("no_rights"))
+                await utils.answer(status, self.strings("cannot_invite"))
                 return
             except (UserPrivacyRestrictedError, UserNotMutualContactError, UserChannelsTooMuchError):
                 failed += 1
